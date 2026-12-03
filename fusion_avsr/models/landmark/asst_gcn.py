@@ -139,6 +139,8 @@ class ASSTGCNLayer(nn.Module):
             [nn.Linear(channels, subgraph_dim, bias=False) for _ in range(num_subgraphs)]
         )
 
+        self.gcn_norm = nn.LayerNorm(channels)
+        self.ffn_norm = nn.LayerNorm(channels)
         self.ffn = nn.Sequential(
             nn.Linear(channels, ffn_hidden_dim),
             nn.ReLU(inplace=True),
@@ -158,21 +160,22 @@ class ASSTGCNLayer(nn.Module):
             position-wise feed-forward unit, both wrapped in residual
             connections.
         """
+        normed = self.gcn_norm(node_features)
         subgraph_outputs = []
         for q in range(self.num_subgraphs):
-            theta = self.theta_proj[q](node_features)  # (B, T, K, D_e)
-            phi = self.phi_proj[q](node_features)  # (B, T, K, D_e)
+            theta = self.theta_proj[q](normed)  # (B, T, K, D_e)
+            phi = self.phi_proj[q](normed)  # (B, T, K, D_e)
             similarity = theta @ phi.transpose(-1, -2)  # (B, T, K, K)
             spatio_temporal_adjacency = torch.softmax(similarity, dim=-1)  # Eq. 6
 
             adjacency = self.semantic_adjacency[q] + spatio_temporal_adjacency  # Eq. 4, per subgraph
-            aggregated = adjacency @ node_features  # (B, T, K, C), Kipf-Welling-style A_hat @ H
+            aggregated = adjacency @ normed  # (B, T, K, C), Kipf-Welling-style A_hat @ H
             subgraph_outputs.append(self.feature_transform[q](aggregated))  # (B, T, K, subgraph_dim)
 
         gcn_output = torch.cat(subgraph_outputs, dim=-1)  # (B, T, K, C) -- Fig. 3's concatenation
         gcn_output = node_features + gcn_output  # first residual connection
 
-        ffn_output = self.ffn(gcn_output)
+        ffn_output = self.ffn(self.ffn_norm(gcn_output))
         return gcn_output + ffn_output  # second residual connection
 
 
@@ -207,6 +210,7 @@ class ASSTGCN(nn.Module):
             ASSTGCNLayer(channels=channels, num_subgraphs=num_subgraphs, num_nodes=num_nodes)
             for _ in range(num_layers)
         ])
+        self.final_norm = nn.LayerNorm(channels)
         self.output_projection = nn.Linear(channels, output_dim) if output_dim is not None else None
         self.channels = channels
 
@@ -227,7 +231,7 @@ class ASSTGCN(nn.Module):
         for layer in self.layers:
             x = layer(x)
 
-        pooled = x.mean(dim=2)  # GAP over K (landmarks), per Fig. 2(c1) -> (B, T, C)
+        pooled = self.final_norm(x).mean(dim=2)  # GAP over K (landmarks), per Fig. 2(c1) -> (B, T, C)
         if self.output_projection is not None:
             pooled = self.output_projection(pooled)
         return pooled
