@@ -147,6 +147,7 @@ def extract_lrlp_sequence(
     video_frames: np.ndarray,
     landmarks: Sequence[Optional[np.ndarray]],
     patch_size: int = PATCH_SIZE,
+    center_jitter: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract the LRLP patch and raw-coordinate sequences for one clip.
 
@@ -172,6 +173,9 @@ def extract_lrlp_sequence(
             96x96 appearance-encoder crop).
         patch_size: Side length of each square patch. Defaults to 32, per
             the paper.
+        center_jitter: Optional ``(38, 2)`` pixel offsets added to each
+            LRLP's patch-crop center (augmentation). Applied to the crop
+            only -- ``raw_coords`` always report the true landmark position.
 
     Returns:
         A tuple ``(patches, raw_coords, valid_mask)``:
@@ -210,10 +214,45 @@ def extract_lrlp_sequence(
     for k, lrlp_index in enumerate(LRLP_INDICES):
         for t in range(num_frames):
             center_xy = filled_landmarks[t, lrlp_index]
-            patches[k, t] = _crop_patch(frames_gray[t], center_xy, patch_size)
+            crop_xy = center_xy if center_jitter is None else center_xy + center_jitter[k]
+            patches[k, t] = _crop_patch(frames_gray[t], crop_xy, patch_size)
             raw_coords[k, t] = center_xy
 
     return patches, raw_coords, valid_mask
+
+
+MOUTH_CORNER_INDICES = (48, 54)
+
+
+def compute_clip_scale(landmarks: Sequence[Optional[np.ndarray]]) -> float:
+    """Return one clip's mouth width in pixels, used to scale-normalize LCFE coordinates.
+
+    The per-frame mouth width (distance between the two mouth corners,
+    iBUG indices 48 and 54) is taken over every frame of the clip, with
+    missing frames forward/back-filled as in ``extract_lrlp_sequence``,
+    and the median is returned. Using the whole clip keeps the scale
+    identical across all word segments cut from the same clip.
+
+    Args:
+        landmarks: The clip's full landmark list, length T, each entry a
+            ``(68, 2)`` array or ``None``.
+
+    Returns:
+        The median mouth width in pixels, as a positive float.
+
+    Raises:
+        ValueError: If the median mouth width is not positive (degenerate
+            landmarks; dividing by it would be meaningless).
+    """
+    filled, _ = _fill_missing_landmarks(landmarks)
+    left, right = MOUTH_CORNER_INDICES
+    widths = np.linalg.norm(filled[:, right] - filled[:, left], axis=-1)
+    scale = float(np.median(widths))
+    if scale <= 0.0:
+        message = f"Non-positive median mouth width ({scale}); cannot scale-normalize coordinates."
+        logger.error(message)
+        raise ValueError(message)
+    return scale
 
 
 def align_to_nose_tip(

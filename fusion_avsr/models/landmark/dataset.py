@@ -15,6 +15,7 @@ import pickle
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
+import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import Dataset
@@ -25,14 +26,23 @@ from fusion_avsr.data.manifest_builder import (
     load_or_build_manifest,
 )
 from fusion_avsr.data.paths import MANIFEST_DIR
-from fusion_avsr.models.landmark.lrlp import align_to_nose_tip, extract_lrlp_sequence
+from fusion_avsr.models.landmark.lrlp import (
+    NUM_LRLPS,
+    align_to_nose_tip,
+    compute_clip_scale,
+    extract_lrlp_sequence,
+)
 from fusion_avsr.utils.video import decode_frame_range
-from fusion_avsr.models.landmark.normalization import normalize_frames
+from fusion_avsr.models.landmark.normalization import normalize_frames, standardize_per_sample
 from fusion_avsr.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
 PathLike = Union[str, Path]
+
+PATCH_CENTER_JITTER_PX = 2
+BRIGHTNESS_JITTER = 0.1
+CONTRAST_JITTER = 0.1
 
 
 def build_word_vocabulary(word_segments: pd.DataFrame) -> Dict[str, int]:
@@ -53,6 +63,24 @@ def build_word_vocabulary(word_segments: pd.DataFrame) -> Dict[str, int]:
     return {word: index for index, word in enumerate(unique_words)}
 
 
+def _sample_patch_center_jitter() -> np.ndarray:
+    """Draw one integer pixel offset per LRLP, shape ``(NUM_LRLPS, 2)``."""
+    offsets = torch.randint(-PATCH_CENTER_JITTER_PX, PATCH_CENTER_JITTER_PX + 1, (NUM_LRLPS, 2))
+    return offsets.numpy().astype(np.float32)
+
+
+def _jitter_brightness_contrast(patches: np.ndarray) -> np.ndarray:
+    """Apply one random contrast scale and brightness shift to a whole sample.
+
+    Applied AFTER per-sample standardization: standardizing already removes
+    any global brightness/contrast change, so jittering before it would be
+    cancelled out exactly.
+    """
+    contrast = 1.0 + (torch.rand(()).item() * 2.0 - 1.0) * CONTRAST_JITTER
+    brightness = (torch.rand(()).item() * 2.0 - 1.0) * BRIGHTNESS_JITTER
+    return (patches * contrast + brightness).astype(np.float32)
+
+
 class GridWordSegmentDataset(Dataset):
     """One sample = one GRID word segment: (LRLP patches, aligned coordinates, class label)."""
 
@@ -66,6 +94,7 @@ class GridWordSegmentDataset(Dataset):
         vocabulary: Optional[Dict[str, int]] = None,
         limit: Optional[int] = None,
         force_rebuild_manifests: bool = False,
+        augment: bool = False,
     ) -> None:
         """Build the dataset, loading/caching GRID's word-segment table as needed.
 
@@ -87,6 +116,10 @@ class GridWordSegmentDataset(Dataset):
                 smoke testing against a handful of clips.
             force_rebuild_manifests: If True, rebuild the cached
                 word-segment table even if it already exists on disk.
+            augment: If True, apply light random augmentation per sample
+                (patch-center jitter, brightness/contrast jitter). Use
+                for the training split only. Draws from torch's global
+                RNG, so it is reproducible under ``torch.manual_seed``.
         """
         manifest_dir = Path(manifest_dir)
         word_segments = load_or_build_manifest(
@@ -107,6 +140,7 @@ class GridWordSegmentDataset(Dataset):
         self.vocabulary = vocabulary if vocabulary is not None else build_word_vocabulary(self.word_segments)
         self.pixel_mean = pixel_mean
         self.pixel_std = pixel_std
+        self.augment = augment
         logger.info(
             "GridWordSegmentDataset: %d word segments, %d-word vocabulary",
             len(self.word_segments), len(self.vocabulary),
@@ -141,10 +175,17 @@ class GridWordSegmentDataset(Dataset):
         frames = decode_frame_range(decoder, int(row["start_frame"]), int(row["end_frame"]))
         landmarks_segment = clip_landmarks[int(row["start_frame"]):int(row["start_frame"]) + len(frames)]
 
-        patches, raw_coords, _valid_mask = extract_lrlp_sequence(frames, landmarks_segment)
-        aligned_coords = align_to_nose_tip(raw_coords, landmarks_segment)  # (K, T, 2)
+        center_jitter = _sample_patch_center_jitter() if self.augment else None
+        patches, raw_coords, _valid_mask = extract_lrlp_sequence(
+            frames, landmarks_segment, center_jitter=center_jitter,
+        )
+        clip_scale = compute_clip_scale(clip_landmarks)
+        aligned_coords = align_to_nose_tip(raw_coords, landmarks_segment) / clip_scale  # (K, T, 2)
 
         patches = normalize_frames(patches, self.pixel_mean, self.pixel_std)
+        patches = standardize_per_sample(patches)
+        if self.augment:
+            patches = _jitter_brightness_contrast(patches)
 
         patches_tensor = torch.from_numpy(patches).float()
         coords_tensor = torch.from_numpy(aligned_coords).float().permute(0, 2, 1)  # (K, 2, T)

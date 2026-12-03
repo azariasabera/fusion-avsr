@@ -157,3 +157,22 @@ def normalize_frames(frames: np.ndarray, mean: float, std: float) -> np.ndarray:
         A float32 array of the same shape as ``frames``, normalized.
     """
     return (frames.astype(np.float32) - mean) / std
+
+
+def standardize_per_sample(patches: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    """Standardize one sample's patch tensor to zero mean and unit variance.
+
+    Removes each sample's own brightness and contrast, independent of the
+    dataset-level statistics. ``eps`` guards against a constant sample.
+
+    Args:
+        patches: Float patch array of any shape (one word segment's
+            ``(K, T, H, W)`` patches).
+        eps: Added to the std to avoid division by zero.
+
+    Returns:
+        A float32 array of the same shape as ``patches``.
+    """
+    mean = patches.mean()
+    std = patches.std()
+    return ((patches - mean) / (std + eps)).astype(np.float32)
