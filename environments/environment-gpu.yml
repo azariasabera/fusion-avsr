@@ -19,10 +19,7 @@ dependencies:
   - matplotlib
   - tqdm
   - pyyaml
-  - hydra-core
-  - omegaconf
   - librosa
-  - ipykernel
   - pysoundfile
   - opencv
   - scikit-image
@@ -30,9 +27,15 @@ dependencies:
   - av
   - sentencepiece
   - pytorch-lightning    # needed to load auto-AVSR's model classes/checkpoint
+  - ipykernel
+  - jupyterlab
+  - git-lfs
   - pip
   - pip:
       - jiwer            # WER/CER metric
       - kagglehub
       - wandb            # optional
+      - hydra-core
+      - omegaconf
       - mediapipe
+# ibug is installed separately from the submodules.

@@ -8,6 +8,7 @@ only their paths are recorded); audio files are real, short synthetic
 real.
 """
 
+import json
 import pickle
 from pathlib import Path
 
@@ -22,12 +23,17 @@ from fusion_avsr.data.manifest_builder import (
     _align_units_to_frame,
     _parse_grid_align,
     _parse_lrs3_transcript,
+    _select_grid_clips_round_robin,
+    _select_lrs3_clips_round_robin,
     build_grid_manifest,
     build_grid_word_segments,
     build_lrs3_manifest,
     check_file_existence,
     check_frame_count_vs_duration,
     check_video_fps,
+    compute_landmark_frame_counts,
+    filter_grid_word_segments,
+    load_or_build_manifest,
 )
 
 SAMPLE_RATE = 16000
@@ -47,6 +53,37 @@ def _write_grid_align(path, rows) -> None:
     with open(path, "w", encoding="utf-8") as f:
         for start_units, end_units, word in rows:
             f.write(f"{start_units} {end_units} {word}\n")
+
+
+def _write_grid_align_with_mpg(align_path, rows) -> None:
+    """Write a GRID .align file, plus the matching empty .mpg placeholder next to its speaker dir.
+
+    _select_grid_clips_round_robin (used by both build_grid_manifest and
+    build_grid_word_segments) selects clips from the .mpg files, not the
+    .align files directly, so a clip needs a .mpg placeholder present to
+    be picked up at all -- matching real GRID's layout, where the two
+    always exist together.
+    """
+    _write_grid_align(align_path, rows)
+    speaker_dir = align_path.parent.parent  # align_path is <speaker_dir>/align/<clip>.align
+    clip_id = align_path.stem
+    (speaker_dir / f"{clip_id}.mpg").write_bytes(b"")
+
+
+def _stub_real_frame_counts(monkeypatch, count=10_000) -> None:
+    """Bypass build_grid_word_segments's real-decode pass in tests using empty placeholder .mpg files.
+
+    compute_real_decodable_frame_counts actually decodes each clip;
+    empty placeholder .mpg files can't be decoded at all (real count 0),
+    which would clamp every word segment's end_frame to 0 and drop it.
+    Tests that don't specifically exercise the real-frame-count clamping
+    should stub a generous count instead, so a clip's word segments keep
+    their .align-derived frame boundaries unclamped.
+    """
+    monkeypatch.setattr(
+        manifest_builder, "compute_real_decodable_frame_counts",
+        lambda manifest, log_path=None: {sid: count for sid in manifest["sample_id"]},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -98,18 +135,83 @@ def test_align_units_to_frame_conversion(units, expected_frame):
 
 
 # ---------------------------------------------------------------------------
+# _select_grid_clips_round_robin
+# ---------------------------------------------------------------------------
+
+def _make_speaker_dirs_with_clips(root, speaker_to_clips):
+    """Create <root>/<speaker>/<clip>.mpg for each speaker's list of clip names."""
+    speaker_dirs = []
+    for speaker, clips in speaker_to_clips.items():
+        speaker_dir = root / speaker
+        speaker_dir.mkdir(parents=True, exist_ok=True)
+        for clip in clips:
+            (speaker_dir / f"{clip}.mpg").write_bytes(b"")
+        speaker_dirs.append(speaker_dir)
+    return sorted(speaker_dirs)
+
+
+def test_select_grid_clips_round_robin_spans_speakers_before_repeating(tmp_path):
+    speaker_dirs = _make_speaker_dirs_with_clips(tmp_path, {
+        "s1_processed": ["clip1", "clip2"],
+        "s2_processed": ["clip1", "clip2"],
+        "s3_processed": ["clip1", "clip2"],
+    })
+
+    selected = _select_grid_clips_round_robin(speaker_dirs, limit=3)
+
+    assert [p.parent.name for p in selected] == ["s1_processed", "s2_processed", "s3_processed"]
+    assert [p.stem for p in selected] == ["clip1", "clip1", "clip1"]
+
+
+def test_select_grid_clips_round_robin_wraps_to_second_clip(tmp_path):
+    speaker_dirs = _make_speaker_dirs_with_clips(tmp_path, {
+        "s1_processed": ["clip1", "clip2"],
+        "s2_processed": ["clip1", "clip2"],
+    })
+
+    selected = _select_grid_clips_round_robin(speaker_dirs, limit=4)
+
+    assert [(p.parent.name, p.stem) for p in selected] == [
+        ("s1_processed", "clip1"), ("s2_processed", "clip1"),
+        ("s1_processed", "clip2"), ("s2_processed", "clip2"),
+    ]
+
+
+def test_select_grid_clips_round_robin_stops_when_every_speaker_exhausted(tmp_path):
+    speaker_dirs = _make_speaker_dirs_with_clips(tmp_path, {"s1_processed": ["clip1"]})
+
+    selected = _select_grid_clips_round_robin(speaker_dirs, limit=5)
+
+    assert len(selected) == 1
+
+
+def test_select_grid_clips_round_robin_none_limit_returns_every_clip_sorted(tmp_path):
+    speaker_dirs = _make_speaker_dirs_with_clips(tmp_path, {
+        "s2_processed": ["clip2", "clip1"],
+        "s1_processed": ["clip1"],
+    })
+
+    selected = _select_grid_clips_round_robin(speaker_dirs, limit=None)
+
+    assert [(p.parent.name, p.stem) for p in selected] == [
+        ("s1_processed", "clip1"), ("s2_processed", "clip1"), ("s2_processed", "clip2"),
+    ]
+
+
+# ---------------------------------------------------------------------------
 # build_grid_word_segments
 # ---------------------------------------------------------------------------
 
-def test_build_grid_word_segments_excludes_sil_and_sp(tmp_path):
+def test_build_grid_word_segments_excludes_sil_and_sp(tmp_path, monkeypatch):
     grid_root = tmp_path / "grid"
-    _write_grid_align(grid_root / "s1_processed" / "align" / "bbaf2n.align", [
+    _write_grid_align_with_mpg(grid_root / "s1_processed" / "align" / "bbaf2n.align", [
         (0, 25000, "sil"),
         (25000, 50000, "place"),
         (50000, 62500, "blue"),
         (62500, 65000, "sp"),
         (65000, 90000, "again"),
     ])
+    _stub_real_frame_counts(monkeypatch)
 
     word_segments = build_grid_word_segments(grid_root)
 
@@ -117,11 +219,12 @@ def test_build_grid_word_segments_excludes_sil_and_sp(tmp_path):
     assert not set(word_segments["word"]) & GRID_NON_WORD_TOKENS
 
 
-def test_build_grid_word_segments_frame_conversion_and_sample_id(tmp_path):
+def test_build_grid_word_segments_frame_conversion_and_sample_id(tmp_path, monkeypatch):
     grid_root = tmp_path / "grid"
-    _write_grid_align(grid_root / "s3_processed" / "align" / "clip1.align", [
+    _write_grid_align_with_mpg(grid_root / "s3_processed" / "align" / "clip1.align", [
         (25000, 50000, "lay"),
     ])
+    _stub_real_frame_counts(monkeypatch)
 
     word_segments = build_grid_word_segments(grid_root)
 
@@ -132,10 +235,61 @@ def test_build_grid_word_segments_frame_conversion_and_sample_id(tmp_path):
     assert row["end_frame"] == 50
 
 
-def test_build_grid_word_segments_limit_caps_number_of_clips(tmp_path):
+def test_build_grid_word_segments_drops_zero_length_segments_and_logs(tmp_path, monkeypatch):
     grid_root = tmp_path / "grid"
-    _write_grid_align(grid_root / "s1_processed" / "align" / "clip1.align", [(0, 25000, "bin")])
-    _write_grid_align(grid_root / "s1_processed" / "align" / "clip2.align", [(0, 25000, "lay")])
+    _write_grid_align_with_mpg(grid_root / "s1_processed" / "align" / "clip1.align", [
+        (25000, 50000, "bin"),  # 1 full frame -> kept
+        (50000, 50500, "b"),    # rounds to start_frame == end_frame -> dropped
+    ])
+    _stub_real_frame_counts(monkeypatch)
+    log_path = tmp_path / "dropped.log"
+
+    word_segments = build_grid_word_segments(grid_root, log_path=log_path)
+
+    assert list(word_segments["word"]) == ["bin"]
+    log_text = log_path.read_text()
+    assert "s1_clip1" in log_text
+    assert "'b'" in log_text
+
+
+def test_build_grid_word_segments_clamps_end_frame_to_real_decodable_count(tmp_path, monkeypatch):
+    grid_root = tmp_path / "grid"
+    _write_grid_align_with_mpg(grid_root / "s1_processed" / "align" / "clip1.align", [
+        (0, 100000, "word"),  # .align timing alone implies end_frame=100
+    ])
+    monkeypatch.setattr(
+        manifest_builder, "compute_real_decodable_frame_counts",
+        lambda manifest, log_path=None: {sid: 60 for sid in manifest["sample_id"]},
+    )
+
+    word_segments = build_grid_word_segments(grid_root)
+
+    assert len(word_segments) == 1
+    assert word_segments.iloc[0]["end_frame"] == 60  # clamped to the real, shorter count
+
+
+def test_build_grid_word_segments_drops_segment_entirely_beyond_real_frame_count(tmp_path, monkeypatch):
+    grid_root = tmp_path / "grid"
+    _write_grid_align_with_mpg(grid_root / "s1_processed" / "align" / "clip1.align", [
+        (100000, 150000, "late_word"),  # start_frame=100, past the clip's real 60 frames
+    ])
+    monkeypatch.setattr(
+        manifest_builder, "compute_real_decodable_frame_counts",
+        lambda manifest, log_path=None: {sid: 60 for sid in manifest["sample_id"]},
+    )
+    log_path = tmp_path / "dropped.log"
+
+    word_segments = build_grid_word_segments(grid_root, log_path=log_path)
+
+    assert len(word_segments) == 0
+    assert "late_word" in log_path.read_text()
+
+
+def test_build_grid_word_segments_limit_caps_number_of_clips(tmp_path, monkeypatch):
+    grid_root = tmp_path / "grid"
+    _write_grid_align_with_mpg(grid_root / "s1_processed" / "align" / "clip1.align", [(0, 25000, "bin")])
+    _write_grid_align_with_mpg(grid_root / "s1_processed" / "align" / "clip2.align", [(0, 25000, "lay")])
+    _stub_real_frame_counts(monkeypatch)
 
     word_segments = build_grid_word_segments(grid_root, limit=1)
 
@@ -143,11 +297,12 @@ def test_build_grid_word_segments_limit_caps_number_of_clips(tmp_path):
     assert word_segments.iloc[0]["sample_id"] == "s1_clip1"
 
 
-def test_build_grid_word_segments_writes_csv_when_requested(tmp_path):
+def test_build_grid_word_segments_writes_csv_when_requested(tmp_path, monkeypatch):
     grid_root = tmp_path / "grid"
-    _write_grid_align(grid_root / "s1_processed" / "align" / "clip1.align", [
+    _write_grid_align_with_mpg(grid_root / "s1_processed" / "align" / "clip1.align", [
         (0, 25000, "bin"),
     ])
+    _stub_real_frame_counts(monkeypatch)
     output_csv = tmp_path / "manifests" / "grid_word_segments.csv"
 
     build_grid_word_segments(grid_root, output_csv=output_csv)
@@ -202,6 +357,27 @@ def test_build_grid_manifest_limit_caps_number_of_clips(tmp_path):
     manifest = build_grid_manifest(grid_root, landmarks_root, audio_output_dir, limit=1)
 
     assert len(manifest) == 1
+
+
+def test_build_grid_manifest_and_word_segments_reference_same_clips_with_limit(tmp_path, monkeypatch):
+    grid_root = tmp_path / "grid"
+    landmarks_root = tmp_path / "grid_landmarks"
+    audio_output_dir = tmp_path / "audio"
+
+    for speaker in ["s1_processed", "s2_processed"]:
+        speaker_dir = grid_root / speaker
+        for clip in ["clip1", "clip2"]:
+            speaker_dir.mkdir(parents=True, exist_ok=True)
+            (speaker_dir / f"{clip}.mpg").write_bytes(b"")
+            _write_grid_align(speaker_dir / "align" / f"{clip}.align", [(0, 25000, "bin")])
+            sample_id = f"{speaker.replace('_processed', '')}_{clip}"
+            _write_silence_wav(audio_output_dir / f"{sample_id}.wav", duration_sec=1.0)
+    _stub_real_frame_counts(monkeypatch)
+
+    manifest = build_grid_manifest(grid_root, landmarks_root, audio_output_dir, limit=2)
+    word_segments = build_grid_word_segments(grid_root, limit=2)
+
+    assert set(manifest["sample_id"]) == set(word_segments["sample_id"]) == {"s1_clip1", "s2_clip1"}
 
 
 def test_build_grid_manifest_raises_if_audio_not_extracted(tmp_path):
@@ -270,6 +446,63 @@ def test_build_lrs3_manifest_sets_source_for_test_split(tmp_path):
 def test_build_lrs3_manifest_rejects_unknown_source(tmp_path):
     with pytest.raises(ValueError):
         build_lrs3_manifest(tmp_path, tmp_path, tmp_path, source="lrs3_pretrain")
+
+
+def _make_video_dirs_with_clips(root, video_to_clips):
+    """Create <root>/<video_id>/<clip>.mp4 for each video's list of clip names."""
+    video_dirs = []
+    for video_id, clips in video_to_clips.items():
+        video_dir = root / video_id
+        video_dir.mkdir(parents=True, exist_ok=True)
+        for clip in clips:
+            (video_dir / f"{clip}.mp4").write_bytes(b"")
+        video_dirs.append(video_dir)
+    return sorted(video_dirs)
+
+
+def test_select_lrs3_clips_round_robin_spans_videos_before_repeating(tmp_path):
+    video_dirs = _make_video_dirs_with_clips(tmp_path, {
+        "vidA": ["00001", "00002"],
+        "vidB": ["00001", "00002"],
+    })
+
+    selected = _select_lrs3_clips_round_robin(video_dirs, limit=2)
+
+    assert [(p.parent.name, p.stem) for p in selected] == [("vidA", "00001"), ("vidB", "00001")]
+
+
+def test_select_lrs3_clips_round_robin_none_limit_returns_every_clip_sorted(tmp_path):
+    video_dirs = _make_video_dirs_with_clips(tmp_path, {
+        "vidB": ["00002", "00001"],
+        "vidA": ["00001"],
+    })
+
+    selected = _select_lrs3_clips_round_robin(video_dirs, limit=None)
+
+    assert [(p.parent.name, p.stem) for p in selected] == [
+        ("vidA", "00001"), ("vidB", "00001"), ("vidB", "00002"),
+    ]
+
+
+def test_build_lrs3_manifest_limit_spans_multiple_video_ids(tmp_path):
+    lrs3_root = tmp_path / "lrs3"
+    audio_output_dir = tmp_path / "audio"
+
+    for video_id in ["vidA", "vidB"]:
+        video_dir = lrs3_root / video_id
+        for clip in ["00001", "00002"]:
+            video_dir.mkdir(parents=True, exist_ok=True)
+            (video_dir / f"{clip}.mp4").write_bytes(b"")
+            (video_dir / f"{clip}.txt").write_text("Text:  HI\nConf:  0.9\n", encoding="utf-8")
+            _write_silence_wav(audio_output_dir / f"{video_id}_{clip}.wav", duration_sec=1.0)
+
+    manifest = build_lrs3_manifest(
+        lrs3_root, audio_output_dir, tmp_path / "landmarks", source="lrs3_trainval", limit=2,
+    )
+
+    # With sorted-first-N truncation this would have been vidA_00001/vidA_00002
+    # (one video exhausted before the next); round-robin spans both videos.
+    assert set(manifest["sample_id"]) == {"vidA_00001", "vidB_00001"}
 
 
 def test_saved_csv_is_cleaned_and_matches_returned_manifest(tmp_path):
@@ -391,3 +624,225 @@ def test_check_video_fps_empty_when_all_match(monkeypatch):
     problems = check_video_fps(manifest, expected_fps=25)
 
     assert len(problems) == 0
+
+
+# ---------------------------------------------------------------------------
+# load_or_build_manifest
+# ---------------------------------------------------------------------------
+
+def test_load_or_build_manifest_builds_and_caches_on_first_call(tmp_path):
+    csv_path = tmp_path / "manifests" / "fake.csv"
+    calls = []
+
+    def fake_builder(foo, output_csv):
+        calls.append(foo)
+        df = pd.DataFrame([{"sample_id": "a", "foo": foo}])
+        df.to_csv(output_csv, index=False)
+        return df
+
+    result = load_or_build_manifest(csv_path, fake_builder, foo="bar")
+
+    assert calls == ["bar"]
+    assert csv_path.exists()
+    assert list(result["sample_id"]) == ["a"]
+
+
+def test_load_or_build_manifest_loads_cache_on_second_call(tmp_path):
+    csv_path = tmp_path / "fake.csv"
+    calls = []
+
+    def fake_builder(output_csv):
+        calls.append(1)
+        df = pd.DataFrame([{"sample_id": "a"}])
+        df.to_csv(output_csv, index=False)
+        return df
+
+    first = load_or_build_manifest(csv_path, fake_builder)
+    second = load_or_build_manifest(csv_path, fake_builder)
+
+    assert calls == [1]  # builder only ran once
+    pd.testing.assert_frame_equal(first, second)
+
+
+def test_load_or_build_manifest_force_rebuild_ignores_cache(tmp_path):
+    csv_path = tmp_path / "fake.csv"
+    calls = []
+
+    def fake_builder(output_csv):
+        calls.append(1)
+        df = pd.DataFrame([{"sample_id": "a", "n": len(calls)}])
+        df.to_csv(output_csv, index=False)
+        return df
+
+    load_or_build_manifest(csv_path, fake_builder)
+    result = load_or_build_manifest(csv_path, fake_builder, force_rebuild=True)
+
+    assert calls == [1, 1]
+    assert result.iloc[0]["n"] == 2
+
+
+def _fake_manifest_builder(output_csv, **_kwargs):
+    df = pd.DataFrame([{"sample_id": "a"}])
+    df.to_csv(output_csv, index=False)
+    return df
+
+
+def test_load_or_build_manifest_writes_params_sidecar(tmp_path):
+    csv_path = tmp_path / "fake.csv"
+
+    load_or_build_manifest(csv_path, _fake_manifest_builder, limit=5, grid_root=Path("/some/root"))
+
+    params_path = tmp_path / "fake.params.json"
+    assert params_path.exists()
+    recorded = json.loads(params_path.read_text())
+    assert recorded == {"limit": 5, "grid_root": "/some/root"}  # Path serialized as str
+
+
+def test_load_or_build_manifest_raises_on_param_mismatch(tmp_path):
+    csv_path = tmp_path / "fake.csv"
+    load_or_build_manifest(csv_path, _fake_manifest_builder, limit=5)
+
+    with pytest.raises(ValueError, match="different parameters"):
+        load_or_build_manifest(csv_path, _fake_manifest_builder, limit=10)
+
+
+def test_load_or_build_manifest_same_params_loads_cache_fine(tmp_path):
+    csv_path = tmp_path / "fake.csv"
+    load_or_build_manifest(csv_path, _fake_manifest_builder, limit=5)
+
+    result = load_or_build_manifest(csv_path, _fake_manifest_builder, limit=5)
+
+    assert list(result["sample_id"]) == ["a"]
+
+
+def test_load_or_build_manifest_missing_sidecar_trusts_cache(tmp_path):
+    csv_path = tmp_path / "fake.csv"
+    pd.DataFrame([{"sample_id": "a"}]).to_csv(csv_path, index=False)  # no sidecar written
+
+    result = load_or_build_manifest(csv_path, _fake_manifest_builder, limit=5)
+
+    assert list(result["sample_id"]) == ["a"]
+
+
+def test_load_or_build_manifest_force_rebuild_bypasses_param_mismatch(tmp_path):
+    csv_path = tmp_path / "fake.csv"
+    load_or_build_manifest(csv_path, _fake_manifest_builder, limit=5)
+
+    result = load_or_build_manifest(csv_path, _fake_manifest_builder, limit=10, force_rebuild=True)
+
+    assert list(result["sample_id"]) == ["a"]
+    params_path = tmp_path / "fake.params.json"
+    assert json.loads(params_path.read_text()) == {"limit": 10}
+
+
+# ---------------------------------------------------------------------------
+# compute_landmark_frame_counts / filter_grid_word_segments
+# ---------------------------------------------------------------------------
+
+def _write_landmarks(path, num_frames) -> None:
+    """Write a landmark .pkl file of the given length (contents don't matter, only len())."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        pickle.dump([None] * num_frames, f)
+
+
+def test_compute_landmark_frame_counts_reads_real_lengths(tmp_path):
+    landmark_path = tmp_path / "clip.pkl"
+    _write_landmarks(landmark_path, num_frames=42)
+    manifest = pd.DataFrame([{"sample_id": "a", "landmark_path": str(landmark_path)}])
+
+    counts = compute_landmark_frame_counts(manifest)
+
+    assert counts == {"a": 42}
+
+
+def test_compute_landmark_frame_counts_logs_and_zeros_unloadable_clips(tmp_path):
+    manifest = pd.DataFrame([{"sample_id": "bad", "landmark_path": str(tmp_path / "missing.pkl")}])
+    log_path = tmp_path / "failed.log"
+
+    counts = compute_landmark_frame_counts(manifest, log_path=log_path)
+
+    assert counts == {"bad": 0}
+    assert "bad" in log_path.read_text()
+
+
+def test_filter_grid_word_segments_drops_rows_for_missing_clips(tmp_path):
+    word_segments = pd.DataFrame([
+        {"sample_id": "s1_a", "word": "bin", "start_frame": 0, "end_frame": 10},
+        {"sample_id": "s1_b", "word": "lay", "start_frame": 0, "end_frame": 10},
+    ])
+    landmark_path = tmp_path / "s1_a.pkl"
+    _write_landmarks(landmark_path, num_frames=100)
+    manifest = pd.DataFrame([{"sample_id": "s1_a", "landmark_path": str(landmark_path)}])
+
+    filtered = filter_grid_word_segments(word_segments, manifest)
+
+    assert list(filtered["sample_id"]) == ["s1_a"]  # s1_b's clip isn't in manifest
+
+
+def test_filter_grid_word_segments_clamps_end_frame_to_landmark_count(tmp_path):
+    word_segments = pd.DataFrame([
+        {"sample_id": "s1_a", "word": "bin", "start_frame": 0, "end_frame": 100},
+    ])
+    landmark_path = tmp_path / "s1_a.pkl"
+    _write_landmarks(landmark_path, num_frames=60)  # shorter than end_frame implies
+    manifest = pd.DataFrame([{"sample_id": "s1_a", "landmark_path": str(landmark_path)}])
+
+    filtered = filter_grid_word_segments(word_segments, manifest)
+
+    assert filtered.iloc[0]["end_frame"] == 60
+
+
+def test_filter_grid_word_segments_drops_segment_beyond_landmark_count(tmp_path):
+    word_segments = pd.DataFrame([
+        {"sample_id": "s1_a", "word": "late", "start_frame": 100, "end_frame": 150},
+    ])
+    landmark_path = tmp_path / "s1_a.pkl"
+    _write_landmarks(landmark_path, num_frames=60)
+    manifest = pd.DataFrame([{"sample_id": "s1_a", "landmark_path": str(landmark_path)}])
+    log_path = tmp_path / "dropped.log"
+
+    filtered = filter_grid_word_segments(word_segments, manifest, log_path=log_path)
+
+    assert len(filtered) == 0
+    assert "late" in log_path.read_text()
+
+
+def _write_landmarks_with_validity(path, valid_flags) -> None:
+    """Write a landmark .pkl file with a real placeholder for True entries, None for False ones."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        pickle.dump([("real",) if valid else None for valid in valid_flags], f)
+
+
+def test_filter_grid_word_segments_drops_segment_with_no_valid_landmarks(tmp_path):
+    word_segments = pd.DataFrame([
+        {"sample_id": "s1_a", "word": "blink", "start_frame": 2, "end_frame": 5},
+    ])
+    landmark_path = tmp_path / "s1_a.pkl"
+    # Frames 2, 3, 4 (the word's range) are all None; frames elsewhere are valid.
+    _write_landmarks_with_validity(landmark_path, [True, True, False, False, False, True, True])
+    manifest = pd.DataFrame([{"sample_id": "s1_a", "landmark_path": str(landmark_path)}])
+    log_path = tmp_path / "dropped.log"
+
+    filtered = filter_grid_word_segments(word_segments, manifest, log_path=log_path)
+
+    assert len(filtered) == 0
+    assert "blink" in log_path.read_text()
+    assert "no valid face detection" in log_path.read_text()
+
+
+def test_filter_grid_word_segments_keeps_segment_with_partial_valid_landmarks(tmp_path):
+    word_segments = pd.DataFrame([
+        {"sample_id": "s1_a", "word": "bin", "start_frame": 2, "end_frame": 5},
+    ])
+    landmark_path = tmp_path / "s1_a.pkl"
+    # Frame 3 (inside the word's range) is None, but frames 2 and 4 are valid --
+    # _fill_missing_landmarks can forward/back-fill a partial gap like this.
+    _write_landmarks_with_validity(landmark_path, [True, True, True, False, True, True, True])
+    manifest = pd.DataFrame([{"sample_id": "s1_a", "landmark_path": str(landmark_path)}])
+
+    filtered = filter_grid_word_segments(word_segments, manifest)
+
+    assert len(filtered) == 1
+    assert filtered.iloc[0]["word"] == "bin"

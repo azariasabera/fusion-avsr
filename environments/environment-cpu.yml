@@ -18,10 +18,10 @@ dependencies:
   - matplotlib
   - tqdm
   - pyyaml
-  - hydra-core
-  - omegaconf
   - librosa
   - ipykernel
+  - jupyterlab
+  - git-lfs
   - pysoundfile
   - opencv
   - scikit-image
@@ -34,4 +34,6 @@ dependencies:
       - jiwer
       - kagglehub
       - wandb
-      - mediapipe
+      - hydra-core
+      - omegaconf       
+      - mediapipe       

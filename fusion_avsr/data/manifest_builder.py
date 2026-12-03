@@ -34,9 +34,10 @@ hand.
 
 from __future__ import annotations
 
+import json
 import pickle
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Tuple, Union
 
 import pandas as pd
 
@@ -45,6 +46,7 @@ from fusion_avsr.data.audio_extraction import (
     get_wav_duration_sec,
 )
 from fusion_avsr.utils.logging import get_logger
+from fusion_avsr.utils.video import compute_real_decodable_frame_counts
 
 logger = get_logger(__name__)
 
@@ -118,6 +120,91 @@ def _finalize_manifest(
         log_path = output_csv.with_name(f"{output_csv.stem}_dropped.log")
         manifest = clean_manifest(manifest, log_path=log_path)
     _maybe_write_csv(manifest, output_csv)
+    return manifest
+
+
+def _serialize_params(params: dict) -> dict:
+    """Make a builder_kwargs dict JSON-safe (Path -> str), for the sidecar params file."""
+    return {key: (str(value) if isinstance(value, Path) else value) for key, value in params.items()}
+
+
+def load_or_build_manifest(
+    csv_path: PathLike,
+    builder_fn: Callable[..., pd.DataFrame],
+    force_rebuild: bool = False,
+    **builder_kwargs: object,
+) -> pd.DataFrame:
+    """Load a cached manifest CSV, building and caching it on first use.
+
+    Manifests are expensive to build (walking tens of thousands of raw
+    dataset files) but cheap to load once built. This makes that
+    build-once-then-cache pattern uniform across every caller: the first
+    call for a given ``csv_path`` builds the manifest and saves it there;
+    every later call, from any script or notebook, just loads the saved
+    CSV instead of rebuilding it.
+
+    The exact ``builder_kwargs`` used to build the cached CSV are also
+    recorded, alongside it, in a ``<name>.params.json`` sidecar file.
+
+    Args:
+        csv_path: Path to the manifest CSV, conventionally
+            ``fusion_avsr.data.paths.MANIFEST_DIR / "<name>.csv"``.
+        builder_fn: One of this module's ``build_*`` functions. Called as
+            ``builder_fn(**builder_kwargs, output_csv=csv_path)`` -- it
+            must accept an ``output_csv`` keyword argument and both build
+            and save the manifest in one call, exactly like every
+            ``build_*_manifest``/``build_grid_word_segments`` function in
+            this module already does.
+        force_rebuild: If True, rebuild and overwrite the cached CSV (and
+            its params sidecar) even if it already exists.
+        **builder_kwargs: Forwarded to ``builder_fn``, alongside
+            ``output_csv``.
+
+    Returns:
+        The manifest DataFrame, either loaded from ``csv_path`` or freshly
+        built (and now cached at ``csv_path`` for next time).
+
+    Raises:
+        ValueError: If a cached manifest exists whose recorded params
+            sidecar disagrees with the parameters this call is requesting.
+    """
+    csv_path = Path(csv_path)
+    params_path = csv_path.with_name(f"{csv_path.stem}.params.json")
+    requested_params = _serialize_params(builder_kwargs)
+
+    if csv_path.exists() and not force_rebuild:
+        if params_path.exists():
+            with open(params_path, "r", encoding="utf-8") as f:
+                recorded_params = json.load(f)
+            if recorded_params != requested_params:
+                message = (
+                    f"Cached manifest at {csv_path} was built with different parameters than "
+                    f"this call is requesting, please compare the difference below:\n"
+                    f"  recorded:  {recorded_params}\n  requested: {requested_params}\n"
+                    f"Pass force_rebuild=True (or force_rebuild_manifest=True for pretrain_landmark_grid.py), "
+                    f"or delete {csv_path} and {params_path}, to rebuild."
+                )
+                logger.error(message)
+                raise ValueError(message)
+        else:
+            logger.warning(
+                "Cached manifest at %s has no %s sidecar to verify parameters against "
+                "(likely built before this check existed) -- trusting it as-is.",
+                csv_path, params_path,
+            )
+        logger.info("Loading cached manifest from %s", csv_path)
+        return pd.read_csv(csv_path)
+
+    logger.info(
+        "No cached manifest at %s (or force_rebuild=True) -- building it via %s",
+        csv_path, builder_fn.__name__,
+    )
+    manifest = builder_fn(**builder_kwargs, output_csv=csv_path)
+
+    params_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(params_path, "w", encoding="utf-8") as f:
+        json.dump(requested_params, f, indent=2, sort_keys=True)
+
     return manifest
 
 
@@ -209,6 +296,93 @@ def _align_units_to_frame(units: int) -> int:
     return frame
 
 
+def _select_grid_clips_round_robin(
+    speaker_dirs: List[Path],
+    limit: Optional[int],
+) -> List[Path]:
+    """Select up to ``limit`` GRID clips, round-robin across speakers.
+
+    One pass through all speakers takes each speaker's NEXT unused clip.
+    This way, smaller limits still span multiple speakers instead of exhausting one
+    speaker's ~1000 clips before ever reaching a second.
+
+    Args:
+        speaker_dirs: GRID speaker directories (e.g.
+            ``<grid_root>/s10_processed``), in the order round-robin
+            visits them each pass.
+        limit: Maximum number of clips to select. ``None`` selects every
+            clip from every speaker.
+
+    Returns:
+        A list of selected ``.mpg`` paths, in round-robin selection
+        order. Fewer than ``limit`` if every speaker's clips are
+        exhausted first.
+    """
+    if limit is None:
+        return [p for d in speaker_dirs for p in sorted(d.glob("*.mpg"))]
+
+    clips_by_speaker = {d: sorted(d.glob("*.mpg")) for d in speaker_dirs}
+    cursor = {d: 0 for d in speaker_dirs}
+
+    selected = []
+    while len(selected) < limit:
+        made_progress = False
+        for d in speaker_dirs:
+            if len(selected) >= limit:
+                break
+            if cursor[d] < len(clips_by_speaker[d]):
+                selected.append(clips_by_speaker[d][cursor[d]])
+                cursor[d] += 1
+                made_progress = True
+        if not made_progress:
+            break  # every speaker's clips exhausted before reaching limit
+    return selected
+
+
+def _select_lrs3_clips_round_robin(
+    video_dirs: List[Path],
+    limit: Optional[int],
+) -> List[Path]:
+    """Select up to ``limit`` LRS3 clips, round-robin across video IDs.
+
+    Same idea as ``_select_grid_clips_round_robin``, grouped by video_id
+    instead of speaker: one pass takes each video's NEXT unused clip
+    (sorted order, never repeated), so a limit spans multiple videos
+    instead of exhausting one video's clips before ever reaching the next.
+
+    Args:
+        video_dirs: LRS3 video-id directories (e.g.
+            ``<video_root>/<video_id>``), in the order round-robin
+            visits them each pass.
+        limit: Maximum number of clips to select. ``None`` selects every
+            clip from every video.
+
+    Returns:
+        A list of selected ``.mp4`` paths, in round-robin selection
+        order. Fewer than ``limit`` if every video's clips are exhausted
+        first.
+    """
+    if limit is None:
+        return [p for d in video_dirs for p in sorted(d.glob("*.mp4"))]
+
+    clips_by_video = {d: sorted(d.glob("*.mp4")) for d in video_dirs}
+    cursor = {d: 0 for d in video_dirs}
+
+    selected = []
+    while len(selected) < limit:
+        made_progress = False
+        for d in video_dirs:
+            if len(selected) >= limit:
+                break
+            if cursor[d] < len(clips_by_video[d]):
+                selected.append(clips_by_video[d][cursor[d]])
+                cursor[d] += 1
+                made_progress = True
+        if not made_progress:
+            break  # every video's clips exhausted before reaching limit
+    return selected
+
+
 LRS3_SOURCES = ("lrs3_trainval", "lrs3_test")
 
 
@@ -246,10 +420,10 @@ def build_lrs3_manifest(
             ``"lrs3_trainval"`` or ``"lrs3_test"``.
         output_csv: If given, the resulting manifest is also written to
             this path as a CSV file.
-        limit: If given, stop after this many clips (in sorted
-            video_id/clip_id order), instead of walking the entire
-            split. Useful for a quick smoke test against a handful of
-            real clips before committing to a full run.
+        limit: If given, select up to this many clips round-robin across
+            video IDs (see ``_select_lrs3_clips_round_robin``), instead
+            of walking the entire split in sorted video_id/clip_id
+            order.
         clean: If True (default) and ``output_csv`` is given, drop rows
             with missing files or landmark frame-count mismatches (see
             ``clean_manifest``) before writing the CSV, so the returned
@@ -273,31 +447,30 @@ def build_lrs3_manifest(
     audio_output_dir = Path(audio_output_dir)
     landmarks_root = Path(landmarks_root)
 
+    video_dirs = sorted(p for p in video_root.iterdir() if p.is_dir())
+    selected_mp4_paths = _select_lrs3_clips_round_robin(video_dirs, limit)
+
     logger.info("Building %s manifest from %s (limit=%s)", source, video_root, limit)
     rows = []
-    for video_dir in sorted(p for p in video_root.iterdir() if p.is_dir()):
-        if limit is not None and len(rows) >= limit:
-            break
+    for mp4_path in selected_mp4_paths:
+        video_dir = mp4_path.parent
         video_id = video_dir.name
-        for mp4_path in sorted(video_dir.glob("*.mp4")):
-            if limit is not None and len(rows) >= limit:
-                break
-            clip_id = mp4_path.stem
-            txt_path = video_dir / f"{clip_id}.txt"
-            landmark_path = landmarks_root / video_id / f"{clip_id}.pkl"
-            sample_id = f"{video_id}_{clip_id}"
+        clip_id = mp4_path.stem
+        txt_path = video_dir / f"{clip_id}.txt"
+        landmark_path = landmarks_root / video_id / f"{clip_id}.pkl"
+        sample_id = f"{video_id}_{clip_id}"
 
-            wav_path = get_extracted_wav_path(audio_output_dir, sample_id)
+        wav_path = get_extracted_wav_path(audio_output_dir, sample_id)
 
-            rows.append({
-                "sample_id": sample_id,
-                "video_path": str(mp4_path),
-                "audio_path": str(wav_path),
-                "landmark_path": str(landmark_path),
-                "transcript": _parse_lrs3_transcript(txt_path),
-                "duration_sec": get_wav_duration_sec(wav_path),
-                "source": source,
-            })
+        rows.append({
+            "sample_id": sample_id,
+            "video_path": str(mp4_path),
+            "audio_path": str(wav_path),
+            "landmark_path": str(landmark_path),
+            "transcript": _parse_lrs3_transcript(txt_path),
+            "duration_sec": get_wav_duration_sec(wav_path),
+            "source": source,
+        })
 
     manifest = pd.DataFrame(rows, columns=MANIFEST_COLUMNS)
     logger.info("Built %s manifest: %d clips", source, len(manifest))
@@ -317,23 +490,14 @@ def build_grid_manifest(
     Walks ``<grid_root>/s<N>_processed/<clip>.mpg`` (and its matching
     ``.align`` file at ``<grid_root>/s<N>_processed/align/<clip>.align``).
     Audio is NOT extracted here -- ``scripts/extract_audio.sh`` must be
-    run against GRID first (see that script's docstring); this function
-    only resolves the ``.wav`` path it wrote and fails clearly if that
-    has not happened yet. Landmarks are also not generated here -- this
-    function expects a landmark ``.pkl`` file to already exist at
-    ``<landmarks_root>/s<N>_processed/<clip>.pkl`` -- i.e. the landmarks
-    directory mirrors GRID's own ``s<N>_processed/<clip>`` layout exactly,
-    just rooted at ``landmarks_root`` instead of ``grid_root`` and with a
-    ``.pkl`` extension instead of ``.mpg``. This is the same path
-    convention ``scripts/extract_landmarks_grid.py`` writes to -- the two
-    must stay in sync.
+    run against GRID first; this function only resolves the ``.wav`` path
+    it wrote and fails clearly if that has not happened yet. Landmarks are
+    also not generated here -- this function expects a landmark ``.pkl`` file
+    to already exist at ``<landmarks_root>/s<N>_processed/<clip>.pkl``.
 
-    IMPORTANT: this is a per-CLIP manifest, used only for bookkeeping and
-    consistency checks (e.g. "does every clip have a landmark file").
-    GRID's ``transcript`` field here is a plain-text rendering for humans
-    reading the manifest ONLY -- it is NOT what the word-recognition
-    pretext task actually trains on. That task trains on individual WORD
-    segments, produced by ``build_grid_word_segments`` instead.
+    This is NOT what the word-recognition pretext task actually trains on.
+    That task trains on individual WORD segments, produced by
+    ``build_grid_word_segments`` instead.
 
     Args:
         grid_root: Path to the GRID dataset root (e.g.
@@ -348,10 +512,9 @@ def build_grid_manifest(
             expected at ``<audio_output_dir>/<speaker>_<clip>.wav``.
         output_csv: If given, the resulting manifest is also written to
             this path as a CSV file.
-        limit: If given, stop after this many clips (in sorted
-            speaker/clip order), instead of walking all 33 speakers.
-            Useful for a quick smoke test against a handful of real
-            clips before committing to a full run over all ~33,000.
+        limit: If given, select up to this many clips round-robin across
+            speakers (see ``_select_grid_clips_round_robin``), instead of
+            walking all 33 speakers in sorted order.
         clean: If True (default) and ``output_csv`` is given, drop rows
             with missing files or landmark frame-count mismatches (see
             ``clean_manifest``) before writing the CSV, so the returned
@@ -367,47 +530,94 @@ def build_grid_manifest(
     landmarks_root = Path(landmarks_root)
     audio_output_dir = Path(audio_output_dir)
 
+    speaker_dirs = sorted(p for p in grid_root.iterdir() if p.is_dir())
+    selected_mpg_paths = _select_grid_clips_round_robin(speaker_dirs, limit)
+
     logger.info("Building GRID manifest from %s (limit=%s)", grid_root, limit)
     rows = []
-    for speaker_dir in sorted(p for p in grid_root.iterdir() if p.is_dir()):
-        if limit is not None and len(rows) >= limit:
-            break
+    for mpg_path in selected_mpg_paths:
+        speaker_dir = mpg_path.parent
         speaker = speaker_dir.name.replace("_processed", "")
-        align_dir = speaker_dir / "align"
+        clip_id = mpg_path.stem
+        align_path = speaker_dir / "align" / f"{clip_id}.align"
+        landmark_path = landmarks_root / speaker_dir.name / f"{clip_id}.pkl"
+        sample_id = f"{speaker}_{clip_id}"
 
-        for mpg_path in sorted(speaker_dir.glob("*.mpg")):
-            if limit is not None and len(rows) >= limit:
-                break
-            clip_id = mpg_path.stem
-            align_path = align_dir / f"{clip_id}.align"
-            landmark_path = landmarks_root / speaker_dir.name / f"{clip_id}.pkl"
-            sample_id = f"{speaker}_{clip_id}"
+        wav_path = get_extracted_wav_path(audio_output_dir, sample_id)
 
-            wav_path = get_extracted_wav_path(audio_output_dir, sample_id)
+        align_rows = _parse_grid_align(align_path)
+        words = [word for (_, _, word) in align_rows if word not in GRID_NON_WORD_TOKENS]
+        transcript = " ".join(words)
 
-            align_rows = _parse_grid_align(align_path)
-            words = [word for (_, _, word) in align_rows if word not in GRID_NON_WORD_TOKENS]
-            transcript = " ".join(words)
-
-            rows.append({
-                "sample_id": sample_id,
-                "video_path": str(mpg_path),
-                "audio_path": str(wav_path),
-                "landmark_path": str(landmark_path),
-                "transcript": transcript,
-                "duration_sec": get_wav_duration_sec(wav_path),
-                "source": "grid",
-            })
+        rows.append({
+            "sample_id": sample_id,
+            "video_path": str(mpg_path),
+            "audio_path": str(wav_path),
+            "landmark_path": str(landmark_path),
+            "transcript": transcript,
+            "duration_sec": get_wav_duration_sec(wav_path),
+            "source": "grid",
+        })
 
     manifest = pd.DataFrame(rows, columns=MANIFEST_COLUMNS)
     logger.info("Built GRID manifest: %d clips", len(manifest))
     return _finalize_manifest(manifest, output_csv, clean)
 
 
+def _clamp_word_segments(
+    word_segments: pd.DataFrame,
+    frame_counts: Dict[str, int],
+    reason: str,
+    log_path: Optional[PathLike] = None,
+) -> pd.DataFrame:
+    """Clamp each segment's ``end_frame`` to its parent clip's entry 
+    in ``frame_counts``, dropping empties.
+
+    Args:
+        word_segments: A word-segment table with ``sample_id``, ``word``,
+            ``start_frame``, ``end_frame`` columns.
+        frame_counts: ``sample_id -> the max frame index (exclusive) this
+            clip actually supports``.
+        reason: Short label identifying which count this clamp was
+            against (e.g. ``"real_frame_count"`` or
+            ``"landmark_frame_count"``), included in dropped-row log
+            lines and the summary ``logger.warning``.
+        log_path: Optional append-only log file for dropped rows.
+
+    Returns:
+        A copy of ``word_segments``, ``end_frame`` clamped, rows left
+        with no usable frames removed, index reset.
+    """
+    max_frames = word_segments["sample_id"].map(frame_counts)
+    max_frames = max_frames.fillna(word_segments["end_frame"])
+    clamped_end_frame = word_segments["end_frame"].where(
+        word_segments["end_frame"] <= max_frames, max_frames
+    ).astype(int)
+    keep_mask = word_segments["start_frame"] < clamped_end_frame
+
+    if (~keep_mask).any():
+        dropped = word_segments[~keep_mask]
+        dropped_ends = clamped_end_frame[~keep_mask]
+        dropped_lines = [
+            f"{row.sample_id}: dropped word={row.word!r} (start_frame={row.start_frame} >= "
+            f"clamped end_frame={end}, {reason}={frame_counts.get(row.sample_id)})\n"
+            for row, end in zip(dropped.itertuples(), dropped_ends)
+        ]
+        logger.warning("Dropped %d word segment(s) clamping against %s", len(dropped_lines), reason)
+        if log_path is not None:
+            with open(log_path, "a") as f:
+                f.writelines(dropped_lines)
+
+    result = word_segments[keep_mask].copy()
+    result["end_frame"] = clamped_end_frame[keep_mask]
+    return result.reset_index(drop=True)
+
+
 def build_grid_word_segments(
     grid_root: PathLike,
     output_csv: Optional[PathLike] = None,
     limit: Optional[int] = None,
+    log_path: Optional[PathLike] = None,
 ) -> pd.DataFrame:
     """Build the word-level segment table used by the word-recognition pretext task.
 
@@ -427,20 +637,22 @@ def build_grid_word_segments(
 
     Timestamps are converted by dividing the raw ``.align`` timestamp (in
     units of 1/25000 second) by 25000 to get seconds, then multiplying by
-    25fps to get a frame index.
-
+    25fps to get a frame index. 
+    
     Args:
         grid_root: Path to the GRID dataset root (same as
             ``build_grid_manifest``'s ``grid_root`` argument).
         output_csv: If given, the resulting table is also written to this
             path as a CSV file (conventionally
             ``manifests/grid_word_segments.csv``).
-        limit: If given, stop after this many CLIPS (i.e. ``.align``
-            files, in sorted speaker/clip order) have been processed --
-            note this bounds the number of source clips, not the number
-            of output word-segment rows, since one clip produces several
-            words. Useful for a quick smoke test before committing to a
-            full run over all 33,000 clips.
+        limit: If given, select up to this many CLIPS round-robin across
+            speakers (see ``_select_grid_clips_round_robin``).
+        log_path: Optional path to an append-only log file. Dropped word
+            segments (and any clip that failed to decode at all -- see
+            ``compute_real_decodable_frame_counts``) are logged here. If
+            not given but ``output_csv`` is, a
+            ``<output_csv stem>_dropped_segments.log`` path next to it is
+            used instead.
 
     Returns:
         A DataFrame with columns ``sample_id``, ``word``, ``start_frame``,
@@ -451,33 +663,49 @@ def build_grid_word_segments(
     """
     grid_root = Path(grid_root)
 
+    if log_path is None and output_csv is not None:
+        output_csv_path = Path(output_csv)
+        log_path = output_csv_path.with_name(f"{output_csv_path.stem}_dropped_segments.log")
+
+    speaker_dirs = sorted(p for p in grid_root.iterdir() if p.is_dir())
+    selected_mpg_paths = _select_grid_clips_round_robin(speaker_dirs, limit)
+
+    clip_sample_ids = []
+    clip_video_paths = []
+    for mpg_path in selected_mpg_paths:
+        speaker = mpg_path.parent.name.replace("_processed", "")
+        clip_sample_ids.append(f"{speaker}_{mpg_path.stem}")
+        clip_video_paths.append(str(mpg_path))
+    clip_manifest = pd.DataFrame({"sample_id": clip_sample_ids, "video_path": clip_video_paths})
+
+    logger.info(
+        "Decoding %d GRID clip(s) once to find their real frame counts...", len(clip_manifest)
+    )
+    real_frame_counts = compute_real_decodable_frame_counts(clip_manifest, log_path=log_path)
+
     logger.info("Building GRID word-segment table from %s (limit=%s)", grid_root, limit)
     rows = []
-    num_clips_processed = 0
-    for speaker_dir in sorted(p for p in grid_root.iterdir() if p.is_dir()):
-        if limit is not None and num_clips_processed >= limit:
-            break
+    for mpg_path in selected_mpg_paths:
+        speaker_dir = mpg_path.parent
         speaker = speaker_dir.name.replace("_processed", "")
-        align_dir = speaker_dir / "align"
+        clip_id = mpg_path.stem
+        align_path = speaker_dir / "align" / f"{clip_id}.align"
+        sample_id = f"{speaker}_{clip_id}"
 
-        for align_path in sorted(align_dir.glob("*.align")):
-            if limit is not None and num_clips_processed >= limit:
-                break
-            clip_id = align_path.stem
-            sample_id = f"{speaker}_{clip_id}"
-            num_clips_processed += 1
-
-            for start_units, end_units, word in _parse_grid_align(align_path):
-                if word in GRID_NON_WORD_TOKENS:
-                    continue
-                rows.append({
-                    "sample_id": sample_id,
-                    "word": word,
-                    "start_frame": _align_units_to_frame(start_units),
-                    "end_frame": _align_units_to_frame(end_units),
-                })
+        for start_units, end_units, word in _parse_grid_align(align_path):
+            if word in GRID_NON_WORD_TOKENS:
+                continue
+            rows.append({
+                "sample_id": sample_id,
+                "word": word,
+                "start_frame": _align_units_to_frame(start_units),
+                "end_frame": _align_units_to_frame(end_units),
+            })
 
     word_segments = pd.DataFrame(rows, columns=WORD_SEGMENT_COLUMNS)
+    word_segments = _clamp_word_segments(
+        word_segments, real_frame_counts, reason="real_frame_count", log_path=log_path
+    )
     logger.info("Built GRID word-segment table: %d word segments", len(word_segments))
     _maybe_write_csv(word_segments, output_csv)
     return word_segments
@@ -697,26 +925,145 @@ def clean_manifest(
     logger.info("Cleaned manifest: %d -> %d rows (%d dropped)", len(manifest), len(cleaned), len(bad_ids))
     return cleaned
 
+def compute_landmark_frame_counts(
+    manifest: pd.DataFrame,
+    log_path: Optional[PathLike] = None,
+) -> Dict[str, int]:
+    """Load each clip's landmark ``.pkl`` file once and record its real frame count.
+
+    The landmark-side counterpart to
+    ``fusion_avsr.utils.video.compute_real_decodable_frame_counts``: a
+    clip's landmark file can be shorter than its ``.align``-implied
+    duration too, independently of whether the video itself decodes
+    fully -- checked here rather than in ``build_grid_word_segments``,
+    since ``landmark_path`` is only available once joined against a
+    per-clip manifest (see ``filter_grid_word_segments``).
+
+    Args:
+        manifest: A per-clip manifest-shaped DataFrame with ``sample_id``
+            and ``landmark_path`` columns.
+        log_path: Optional path to an append-only log file. Clips whose
+            landmark file fails to load are logged here and given a
+            count of 0, rather than crashing this whole batch pass over
+            one bad file.
+
+    Returns:
+        A dict mapping each ``sample_id`` to the length of its landmark
+        list.
+    """
+    counts: Dict[str, int] = {}
+    failed_lines = []
+    for row in manifest.itertuples():
+        try:
+            with open(row.landmark_path, "rb") as f:
+                counts[row.sample_id] = len(pickle.load(f))
+        except Exception as e:
+            counts[row.sample_id] = 0
+            failed_lines.append(f"{row.sample_id}: failed to load landmark file {row.landmark_path} ({e})\n")
+
+    if failed_lines:
+        logger.warning("compute_landmark_frame_counts: %d clip(s) failed to load", len(failed_lines))
+        if log_path is not None:
+            with open(log_path, "a") as f:
+                f.writelines(failed_lines)
+
+    return counts
+
+
+def _drop_word_segments_without_valid_landmarks(
+    word_segments: pd.DataFrame,
+    manifest: pd.DataFrame,
+    log_path: Optional[PathLike] = None,
+) -> pd.DataFrame:
+    """Drop word segments whose ``[start_frame, end_frame)`` has zero valid (non-``None``) landmarks.
+
+    Args:
+        word_segments: GRID word-segment table, already clamped to real
+            landmark length (see ``filter_grid_word_segments``).
+        manifest: Manifest with ``sample_id`` and ``landmark_path``
+            columns.
+        log_path: Optional path to an append-only log file for dropped
+            rows.
+
+    Returns:
+        A copy of ``word_segments`` with no-valid-landmark segments
+        removed, index reset.
+    """
+    landmark_path_by_sample_id = dict(zip(manifest["sample_id"], manifest["landmark_path"]))
+    landmarks_cache: Dict[str, list] = {}
+
+    def _has_valid_landmark(row) -> bool:
+        sample_id = row.sample_id
+        if sample_id not in landmarks_cache:
+            with open(landmark_path_by_sample_id[sample_id], "rb") as f:
+                landmarks_cache[sample_id] = pickle.load(f)
+        segment = landmarks_cache[sample_id][row.start_frame:row.end_frame]
+        return any(landmark is not None for landmark in segment)
+
+    keep_mask = pd.Series(
+        [_has_valid_landmark(row) for row in word_segments.itertuples()], index=word_segments.index
+    )
+
+    if (~keep_mask).any():
+        dropped = word_segments[~keep_mask]
+        dropped_lines = [
+            f"{row.sample_id}: dropped word={row.word!r} "
+            f"(no valid face detection in [{row.start_frame}, {row.end_frame}))\n"
+            for row in dropped.itertuples()
+        ]
+        logger.warning("Dropped %d word segment(s) with no valid landmark detections", len(dropped_lines))
+        if log_path is not None:
+            with open(log_path, "a") as f:
+                f.writelines(dropped_lines)
+
+    return word_segments[keep_mask].reset_index(drop=True)
+
+
 def filter_grid_word_segments(
     word_segments: pd.DataFrame,
     manifest: pd.DataFrame,
+    log_path: Optional[PathLike] = None,
 ) -> pd.DataFrame:
-    """Keep word segments whose parent clips are present in a manifest.
+    """Keep word segments whose parent clips are present in a manifest, clamped to real landmark data.
 
-    This performs a semi-join on ``sample_id``. It does not check files or
-    frame counts itself, so pass the result of ``clean_manifest`` when
-    dropped clips must also be removed from the word-segment table.
+    Three things, all scoped to what ``manifest`` (not ``word_segments``)
+    knows about a clip: (1) a semi-join on ``sample_id``, dropping
+    segments whose clip isn't in ``manifest`` (e.g. dropped by
+    ``clean_manifest``); (2) clamping each remaining segment's
+    ``end_frame`` to its parent clip's actual landmark length (see
+    ``compute_landmark_frame_counts``) via ``_clamp_word_segments``; (3)
+    dropping any segment whose (now-clamped) frame range has zero valid
+    (non-``None``) landmark detections at all.
 
     Args:
         word_segments: GRID word-segment table produced by
-            ``build_grid_word_segments``. It must contain a ``sample_id`` column.
+            ``build_grid_word_segments``. It must contain a
+            ``sample_id`` column.
         manifest: Manifest whose ``sample_id`` values define the clips to
-            keep. This should normally be a cleaned GRID manifest.
+            keep, with a ``landmark_path`` column. This should normally
+            be a cleaned GRID manifest.
+        log_path: Optional path to an append-only log file. Segments
+            dropped by either the landmark-length clamp or the
+            valid-detection check (and clips whose landmark file fails
+            to load) are logged here.
 
     Returns:
-        A copy of ``word_segments`` containing only rows whose ``sample_id``
-        occurs in ``manifest``, with the index reset. The input DataFrames
-        are not modified.
+        A copy of ``word_segments`` containing only rows whose
+        ``sample_id`` occurs in ``manifest``, whose
+        ``[start_frame, end_frame)`` fits within the parent clip's real
+        landmark count, and whose frame range has at least one valid
+        face detection, with the index reset. The input DataFrames are
+        not modified.
     """
     valid_ids = set(manifest["sample_id"])
-    return word_segments[word_segments["sample_id"].isin(valid_ids)].reset_index(drop=True)
+    kept = word_segments[word_segments["sample_id"].isin(valid_ids)].reset_index(drop=True)
+    if kept.empty:
+        return kept
+
+    clip_manifest = manifest[manifest["sample_id"].isin(set(kept["sample_id"]))]
+    landmark_frame_counts = compute_landmark_frame_counts(clip_manifest, log_path=log_path)
+    kept = _clamp_word_segments(kept, landmark_frame_counts, reason="landmark_frame_count", log_path=log_path)
+    if kept.empty:
+        return kept
+
+    return _drop_word_segments_without_valid_landmarks(kept, clip_manifest, log_path=log_path)
