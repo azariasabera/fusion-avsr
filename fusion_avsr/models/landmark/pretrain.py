@@ -98,8 +98,8 @@ class GridWordRecognitionModel(nn.Module):
         Returns:
             A ``(B, num_classes)`` tensor of class logits.
         """
-        encoded = self.encoder(patches, aligned_coords)  # (B, T, C)
-        decoded = self.ms_tcn(encoded.permute(0, 2, 1)).permute(0, 2, 1)  # (B, T, C)
+        encoded = self.encoder(patches, aligned_coords, mask)  # (B, T, C)
+        decoded = self.ms_tcn(encoded.permute(0, 2, 1), mask).permute(0, 2, 1)  # (B, T, C)
         pooled = masked_mean_pool(decoded, mask)  # (B, C)
         return self.classifier(self.dropout(pooled))
 

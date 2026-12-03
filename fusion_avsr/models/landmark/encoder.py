@@ -46,7 +46,12 @@ class LandmarkEncoder(nn.Module):
         self.semantic_embedding = LRLPSemanticEmbedding(embed_dim=self.lmfe.output_channels + self.lcfe.output_channels)
         self.asst_gcn = ASSTGCN(channels=ASST_GCN_CHANNELS, output_dim=output_dim)
 
-    def forward(self, patches: torch.Tensor, aligned_coords: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        patches: torch.Tensor,
+        aligned_coords: torch.Tensor,
+        mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Run the full landmark encoder.
 
         Args:
@@ -57,6 +62,9 @@ class LandmarkEncoder(nn.Module):
                 coordinate sequences (Module 1's raw output, aligned via
                 ``align_to_nose_tip``, batched and converted to a float
                 tensor), ``K == 38``.
+            mask: Optional ``(B, T)`` bool tensor, True for real frames.
+                Padded frames are zeroed before the ASST-GCN so they
+                cannot influence real frames through the temporal layers.
 
         Returns:
             A ``(B, T, output_dim)`` tensor (or ``(B, T, 512)`` if
@@ -75,12 +83,14 @@ class LandmarkEncoder(nn.Module):
 
         batch_size, _, num_frames, _, _ = patches.shape
 
-        motion_features = self.lmfe(patches)  # (B, K, 256, T)
-        coordinate_features = self.lcfe(aligned_coords)  # (B, K, 256, T)
+        motion_features = self.lmfe(patches, mask)  # (B, K, 256, T)
+        coordinate_features = self.lcfe(aligned_coords, mask)  # (B, K, 256, T)
         combined = torch.cat([motion_features, coordinate_features], dim=2)  # (B, K, 512, T)
 
         semantic = self.semantic_embedding(batch_size=batch_size, num_frames=num_frames)  # (B, K, 512, T)
         combined = combined + semantic
+        if mask is not None:
+            combined = combined * mask[:, None, None, :].to(combined.dtype)
 
         node_features = combined.permute(0, 3, 1, 2)  # (B, T, K, 512)
         return self.asst_gcn(node_features)  # (B, T, output_dim or 512)
