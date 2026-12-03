@@ -37,6 +37,17 @@ limit: null
 # manifest_builder.py).
 val_speaker_fraction: 0.1
 
+# "speaker" holds out whole speakers (the real validation split). "clip" is a
+# leaky diagnostic control: a random clip-level split with val speakers also
+# present in train. Compare the two to separate speaker-generalization
+# failure from a failure to learn.
+split_mode: speaker
+val_clip_fraction: 0.1
+
+# Diagnostic input ablation. "none" uses both branches; "patches_only" zeros
+# the coordinates; "coords_only" zeros the patches.
+input_ablation: none
+
 # Batch size, learning rate, and number of epochs for the word-
 # recognition pretext task.
 batch_size: 32

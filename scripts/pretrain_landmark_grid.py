@@ -19,6 +19,7 @@ for all available fields. Example invocation:
 
 from __future__ import annotations
 
+import functools
 import json
 import random
 import sys
@@ -47,6 +48,45 @@ from fusion_avsr.models.landmark.pretrain import GridWordRecognitionModel, evalu
 from fusion_avsr.utils.logging import get_logger  # noqa: E402
 
 logger = get_logger(__name__)
+
+VALID_SPLIT_MODES = ("speaker", "clip")
+VALID_INPUT_ABLATIONS = ("none", "patches_only", "coords_only")
+
+
+def _split_manifest_by_clip(
+    manifest: pd.DataFrame,
+    val_clip_fraction: float,
+    seed: int,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Split a GRID per-clip manifest into train/val at random clip level (leaky diagnostic control).
+
+    Unlike ``_split_manifest_by_speaker``, validation clips come from the
+    same speakers as training clips. This is a diagnostic only: comparing
+    its val accuracy to the speaker-held-out val accuracy separates
+    failure to generalize across speakers from failure to learn at all.
+
+    Args:
+        manifest: The per-clip GRID manifest.
+        val_clip_fraction: Fraction of clips held out for validation.
+        seed: Random seed controlling which clips are held out.
+
+    Returns:
+        A tuple ``(train_manifest, val_manifest)``, each a row subset of
+        ``manifest``.
+
+    Raises:
+        ValueError: If ``val_clip_fraction`` is not strictly between 0 and 1.
+    """
+    if not 0.0 < val_clip_fraction < 1.0:
+        raise ValueError(f"val_clip_fraction must be in (0, 1), got {val_clip_fraction}")
+
+    num_val = max(1, round(val_clip_fraction * len(manifest)))
+    rng = random.Random(seed)
+    is_val = pd.Series(False, index=manifest.index)
+    is_val.iloc[rng.sample(range(len(manifest)), k=num_val)] = True
+    train_manifest = manifest[~is_val].reset_index(drop=True)
+    val_manifest = manifest[is_val].reset_index(drop=True)
+    return train_manifest, val_manifest
 
 
 def _split_manifest_by_speaker(
@@ -104,6 +144,19 @@ def _split_manifest_by_speaker(
     return train_manifest, val_manifest
 
 
+def _collate_with_input_ablation(
+    batch: List[Tuple[torch.Tensor, torch.Tensor, int]],
+    input_ablation: str,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Collate a batch, then zero out one input branch for diagnostic ablations."""
+    patches, coords, labels, mask = collate_word_segments(batch)
+    if input_ablation == "patches_only":
+        coords = torch.zeros_like(coords)
+    elif input_ablation == "coords_only":
+        patches = torch.zeros_like(patches)
+    return patches, coords, labels, mask
+
+
 def _plot_training_curves(history: List[Dict[str, float]], output_path: Path) -> None:
     """Plot per-epoch train/val loss and accuracy side by side, saved as one PNG."""
     import matplotlib.pyplot as plt
@@ -156,7 +209,16 @@ def main(cfg: DictConfig) -> None:
         limit=cfg.limit,
     )
 
-    train_manifest, val_manifest = _split_manifest_by_speaker(grid_manifest, cfg.val_speaker_fraction, cfg.seed)
+    if cfg.split_mode not in VALID_SPLIT_MODES:
+        raise ValueError(f"split_mode must be one of {VALID_SPLIT_MODES}, got {cfg.split_mode!r}")
+    if cfg.input_ablation not in VALID_INPUT_ABLATIONS:
+        raise ValueError(f"input_ablation must be one of {VALID_INPUT_ABLATIONS}, got {cfg.input_ablation!r}")
+    logger.info("Split mode: %s, input ablation: %s", cfg.split_mode, cfg.input_ablation)
+
+    if cfg.split_mode == "speaker":
+        train_manifest, val_manifest = _split_manifest_by_speaker(grid_manifest, cfg.val_speaker_fraction, cfg.seed)
+    else:
+        train_manifest, val_manifest = _split_manifest_by_clip(grid_manifest, cfg.val_clip_fraction, cfg.seed)
 
     pixel_mean, pixel_std = load_or_compute_pixel_stats(
         MANIFEST_DIR / "grid_pixel_stats.json",
@@ -173,6 +235,7 @@ def main(cfg: DictConfig) -> None:
         pixel_std=pixel_std,
         limit=cfg.limit,
         force_rebuild_manifests=cfg.force_rebuild_manifest,
+        augment=True,
     )
     val_dataset = GridWordSegmentDataset(
         grid_root=cfg.grid_root,
@@ -185,14 +248,15 @@ def main(cfg: DictConfig) -> None:
     )
     logger.info("Train: %d word segments, Val: %d word segments", len(train_dataset), len(val_dataset))
 
+    collate_fn = functools.partial(_collate_with_input_ablation, input_ablation=cfg.input_ablation)
     train_loader = DataLoader(
         train_dataset, batch_size=cfg.batch_size, shuffle=True,
-        num_workers=cfg.num_workers, collate_fn=collate_word_segments,
+        num_workers=cfg.num_workers, collate_fn=collate_fn,
         generator=torch.Generator().manual_seed(cfg.seed),
     )
     val_loader = DataLoader(
         val_dataset, batch_size=cfg.batch_size, shuffle=False,
-        num_workers=cfg.num_workers, collate_fn=collate_word_segments,
+        num_workers=cfg.num_workers, collate_fn=collate_fn,
     )
 
     model = GridWordRecognitionModel(num_classes=len(train_dataset.vocabulary)).to(device)
