@@ -25,7 +25,7 @@ import random
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import hydra
 import pandas as pd
@@ -45,6 +45,7 @@ from fusion_avsr.models.landmark.dataset import (  # noqa: E402
 )
 from fusion_avsr.models.landmark.normalization import load_or_compute_pixel_stats  # noqa: E402
 from fusion_avsr.models.landmark.pretrain import GridWordRecognitionModel, evaluate, train_one_epoch  # noqa: E402
+from fusion_avsr.models.landmark.val_report import write_val_report  # noqa: E402
 from fusion_avsr.utils.logging import get_logger  # noqa: E402
 
 logger = get_logger(__name__)
@@ -267,6 +268,7 @@ def main(cfg: DictConfig) -> None:
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     best_val_accuracy = 0.0
+    best_checkpoint_path: Optional[Path] = None
     epochs_without_improvement = 0
     history: List[Dict[str, float]] = []
 
@@ -298,6 +300,7 @@ def main(cfg: DictConfig) -> None:
             best_val_accuracy = val_metrics["accuracy"]
             epochs_without_improvement = 0
             checkpoint_path = checkpoint_dir / f"best_{run_timestamp}.pth"
+            best_checkpoint_path = checkpoint_path
             torch.save(
                 {
                     "model_state_dict": model.state_dict(),
@@ -327,6 +330,20 @@ def main(cfg: DictConfig) -> None:
     curves_path = checkpoint_dir / f"training_curves_{run_timestamp}.png"
     _plot_training_curves(history, curves_path)
     logger.info("Wrote training curves to %s", curves_path)
+
+    if not cfg.val_report:
+        return
+    if best_checkpoint_path is None:
+        logger.warning("No best checkpoint was saved; skipping validation report")
+        return
+
+    best_checkpoint = torch.load(best_checkpoint_path, map_location=device)
+    model.load_state_dict(best_checkpoint["model_state_dict"])
+    write_val_report(
+        model, val_dataset, device, collate_fn,
+        batch_size=cfg.batch_size, num_workers=cfg.num_workers,
+        output_dir=checkpoint_dir, run_timestamp=run_timestamp, seed=cfg.seed,
+    )
 
 
 if __name__ == "__main__":

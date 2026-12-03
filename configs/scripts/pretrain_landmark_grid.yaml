@@ -48,6 +48,12 @@ val_clip_fraction: 0.1
 # the coordinates; "coords_only" zeros the patches.
 input_ablation: none
 
+# After training, reload the best checkpoint and write a diagnostic val
+# report (per-speaker and per-word-category accuracy, plus a PNG of sample
+# LRLP patches) next to the checkpoint. See
+# fusion_avsr/models/landmark/val_report.py. Set to false to skip it.
+val_report: true
+
 # Batch size, learning rate, and number of epochs for the word-
 # recognition pretext task.
 batch_size: 32
