@@ -1,0 +1,5 @@
+# V: video only (appearance + landmark).
+name: V
+streams: [appearance, landmark]
+fusion: concat
+max_frames: 600  # the landmark encoder fills a 16 GB T4 at ~600 padded frames

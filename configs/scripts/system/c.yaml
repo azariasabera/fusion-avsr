@@ -1,0 +1,5 @@
+# C: audio + appearance + landmark, concatenated.
+name: C
+streams: [audio, appearance, landmark]
+fusion: concat
+max_frames: 600

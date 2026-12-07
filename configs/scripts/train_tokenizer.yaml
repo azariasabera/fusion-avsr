@@ -1,0 +1,13 @@
+# Hydra config for scripts/train_tokenizer.py.
+
+defaults:
+  - _self_
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+
+cache_dir: null  # e.g. /scratch/your_project_name/cache/v1 (must be set); output goes to <cache_dir>/tokenizer/
+vocab_size: 500
+seed: 42

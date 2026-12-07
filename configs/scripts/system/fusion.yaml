@@ -1,0 +1,5 @@
+# Fusion: audio + appearance + landmark, reliability-gated.
+name: Fusion
+streams: [audio, appearance, landmark]
+fusion: gated
+max_frames: 600

@@ -1,0 +1,50 @@
+# Hydra config for scripts/train_fusion.py. Pick the system with system=a|v|b|c|fusion.
+
+defaults:
+  - system: fusion
+  - _self_
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+
+cache_dir: null                       # e.g. /content/cache/v1 (must be set)
+tokenizer: lrs3_unigram500.model      # inside <cache_dir>/tokenizer/
+train_shards: null                    # list of train shard indices; null = all pulled shards
+
+output_dir: runs
+run_id: ${system.name}                # checkpoints go to <output_dir>/<run_id>/
+remote_dir: null                      # e.g. allas:fusion-avsr-runs (rclone remote); null = local only
+resume: true                          # continue from <output_dir>/<run_id>/last.pt if it exists
+
+epochs: 15
+freeze_landmark_epochs: 2             # landmark encoder runs without gradients in the first epochs
+num_workers: null                     # null = number of CPU cores
+log_every: 50                         # batches
+save_every_minutes: 20
+
+model:
+  d_model: 256
+  num_heads: 4
+  post_layers: 2
+  decoder_layers: 4
+  ffn_dim: 1024
+  dropout: 0.1
+  modality_dropout: 0.1
+  landmark_checkpoint: null           # GRID warm start (.pth); null = random init
+
+optim:
+  lr: 1.0e-3                          # projections, fusion, SNR head, decoder
+  landmark_lr: 1.0e-4                 # pretrained landmark encoder: 0.1x
+  weight_decay: 0.01
+  warmup_fraction: 0.05
+  grad_clip: 5.0
+
+loss:
+  ce: 0.7
+  ctc: 0.3
+  snr: 0.1
+  label_smoothing: 0.1
+
+seed: 42

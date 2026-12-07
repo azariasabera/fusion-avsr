@@ -53,6 +53,8 @@ ENV/
 checkpoints/
 outputs/
 logs/
+runs/
+*.log
 wandb/
 
 # --- Secrets ---

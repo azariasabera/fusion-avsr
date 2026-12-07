@@ -1,0 +1,5 @@
+# A: audio only.
+name: A
+streams: [audio]
+fusion: concat
+max_frames: 8000  # padded frames per batch; no landmark encoder, so batches can be large

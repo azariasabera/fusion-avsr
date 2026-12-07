@@ -1,0 +1,5 @@
+# B: audio + appearance, concatenated.
+name: B
+streams: [audio, appearance]
+fusion: concat
+max_frames: 8000
