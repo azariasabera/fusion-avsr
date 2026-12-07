@@ -1,0 +1,43 @@
+# Hydra config for scripts/build_cache.py (one shard of the frozen-encoder cache).
+
+defaults:
+  - _self_
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+
+# Which split and which shard of it to build. Shards are consecutive blocks of
+# `shard_size` clips, in sample_id order.
+split: train  # train | val | test
+shard_index: 0
+shard_size: 1000
+
+# Machine-specific paths; must be set on the command line.
+output_dir: null             # e.g. /scratch/your_project_name/cache/v1
+musan_root: null             # the folder containing music/, noise/, speech/
+appearance_checkpoint: null  # auto-AVSR VSR checkpoint, e.g. vsr_trlrs3vox2_base.pth
+
+# Manifests; null = manifests/lrs3_trainval_manifest.csv / lrs3_test_manifest.csv.
+trainval_manifest: null
+test_manifest: null
+
+# Fraction of trainval VIDEOS held out as the validation split.
+val_fraction: 0.03
+
+# Variants per clip besides the clean one (train/val; test always stores the
+# full grid: 24 noisy audio + 4 corrupted appearance variants).
+num_noisy_audio: 3
+num_corrupted_appearance: 2
+
+# If set, only the first `limit` clips of the shard are processed, into a
+# separate "<shard>-limitN" directory -- for timing before the real run.
+limit: null
+
+# CPU threads for torch (0 = torch's default).
+num_threads: 0
+
+seed: 42

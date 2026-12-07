@@ -186,7 +186,18 @@ def prepare_appearance_inputs(video_path: PathLike, landmark_path: PathLike) -> 
     Returns:
         A ``(T, 1, 88, 88)`` float tensor.
     """
-    crops = crop_mouth(video_path, landmark_path)  # (T, 96, 96, 3) uint8
+    return crops_to_input(crop_mouth(video_path, landmark_path))
+
+
+def crops_to_input(crops: torch.Tensor) -> torch.Tensor:
+    """Apply the checkpoint's eval transform to mouth crops.
+
+    Args:
+        crops: ``(T, 96, 96, 3)`` uint8 tensor from ``crop_mouth``.
+
+    Returns:
+        A ``(T, 1, 88, 88)`` float tensor.
+    """
     video = crops.permute(0, 3, 1, 2).float() / 255.0  # (T, 3, 96, 96)
     return _EVAL_TRANSFORM(video)
 
