@@ -1,0 +1,25 @@
+# Hydra config for scripts/colab_smoke.py (data-wait measurement on the Colab GPU).
+
+defaults:
+  - _self_
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+
+cache_dir: null            # e.g. /content/cache/v1 (must be set)
+split: train
+shards: [0]                # shard indices pulled to Colab
+landmark_checkpoint: null  # GRID warm start; null = random weights (speed is the same)
+
+batch_size: 8
+num_workers: null          # null = number of CPU cores
+steps: 100
+warmup_steps: 10           # excluded from the timing
+lr: 2.0e-5
+max_wait_fraction: 0.15    # above this, data loading is the bottleneck
+
+seed: 42

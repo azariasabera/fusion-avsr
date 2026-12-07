@@ -1,0 +1,14 @@
+# Hydra config for scripts/pack_landmark_inputs.py (one tar of raw mp4 + pkl per cache shard).
+
+defaults:
+  - _self_
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+
+cache_dir: null  # e.g. /scratch/your_project_name/cache/v1 (must be set)
+split: train     # train | val | test
