@@ -1,11 +1,15 @@
 """Frozen auto-AVSR appearance (lip-reading) encoder, plus its mouth-crop input preparation.
 
-The crop reuses auto-AVSR's own ``VideoProcess`` (from the ``external/auto_avsr``
-submodule): each frame is aligned to a mean face using the clip's 68-point
-landmarks, then a 96x96 patch is cut around the mouth. This is the same crop
-the checkpoint was trained on, applied to our raw 224x224 LRS3 frames (whose
-landmarks live in the same pixel space). It replaces the earlier naive
-224->96 resize, which kept far too much of the face.
+The mouth crop is auto-AVSR's own (``VideoProcess`` in
+``external/auto_avsr/preparation/detectors/retinaface/video_process.py``),
+copied here line for line: each frame is aligned to auto-AVSR's mean face
+using the clip's 68-point landmarks, then a 96x96 patch is cut around the
+mouth. This is the crop the checkpoint was trained on, applied to our raw
+224x224 LRS3 frames (whose landmarks live in the same pixel space). It
+replaces the earlier naive 224->96 resize, which kept far too much of the
+face. It is copied rather than imported because that file imports
+scikit-image at the top (for helpers the crop never uses), and the CPU
+environment's scikit-image is binary-incompatible with its numpy 2.
 
 After cropping, the checkpoint's own eval transform is applied: scale to
 [0, 1], centre-crop to 88x88, grayscale, normalize with mean 0.421 / std 0.165.
@@ -21,12 +25,13 @@ features (e.g. when caching), encode one clip at a time.
 
 from __future__ import annotations
 
-import importlib.util
 import pickle
 import sys
 from pathlib import Path
-from typing import List, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
+import cv2
+import numpy as np
 import torch
 import torchvision
 from torch import nn
@@ -41,7 +46,7 @@ logger = get_logger(__name__)
 PathLike = Union[str, Path]
 
 AUTO_AVSR_ROOT = REPO_ROOT / "external" / "auto_avsr"
-VIDEO_PROCESS_PATH = AUTO_AVSR_ROOT / "preparation" / "detectors" / "retinaface" / "video_process.py"
+MEAN_FACE_PATH = AUTO_AVSR_ROOT / "preparation" / "detectors" / "retinaface" / "20words_mean_face.npy"
 
 VIDEO_FRAME_RATE_HZ = 25.0
 APPEARANCE_DIM = 768
@@ -50,13 +55,72 @@ PIXEL_MEAN = 0.421
 PIXEL_STD = 0.165
 CHECKPOINT_PREFIXES = ("frontend.", "proj_encoder.", "encoder.")
 
+# auto-AVSR VideoProcess settings (its defaults).
+MOUTH_CROP_SIZE = 96
+MIN_FRAMES = 12  # VideoProcess's window_margin: shorter clips are rejected
+SMOOTHING_HALF_WINDOW = 6  # landmarks are averaged over +-6 frames
+ALIGNED_FACE_SIZE = 256
+STABLE_POINTS = (28, 33, 36, 39, 42, 45, 48, 54)  # nose, eye corners, mouth corners
+MOUTH_SLICE = slice(48, 68)
+CENTER_BIAS_THRESHOLD = 5
 
-def _load_video_process():
-    """Import auto-AVSR's ``VideoProcess`` class straight from its file (its folder is not a package)."""
-    spec = importlib.util.spec_from_file_location("auto_avsr_video_process", VIDEO_PROCESS_PATH)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.VideoProcess
+
+def _interpolate_landmarks(landmarks: Sequence[Optional[np.ndarray]]) -> Optional[List[np.ndarray]]:
+    """Fill missing (``None``) frames: linear interpolation inside gaps, nearest detection at the ends.
+
+    Args:
+        landmarks: One clip's per-frame ``(68, 2)`` landmarks or ``None``.
+
+    Returns:
+        A list of ``(68, 2)`` arrays, or ``None`` if no frame has a detection.
+    """
+    landmarks = list(landmarks)
+    valid = [i for i, lm in enumerate(landmarks) if lm is not None]
+    if not valid:
+        return None
+    for start, stop in zip(valid[:-1], valid[1:]):
+        for i in range(1, stop - start):
+            landmarks[start + i] = landmarks[start] + i / (stop - start) * (landmarks[stop] - landmarks[start])
+    landmarks[:valid[0]] = [landmarks[valid[0]]] * valid[0]
+    landmarks[valid[-1]:] = [landmarks[valid[-1]]] * (len(landmarks) - valid[-1])
+    return landmarks
+
+
+def _crop_frame(frame: np.ndarray, landmarks: np.ndarray, stable_reference: np.ndarray) -> np.ndarray:
+    """Align one frame to the mean face and cut the 96x96 patch centred on the mouth.
+
+    Args:
+        frame: ``(H, W, 3)`` uint8 RGB frame.
+        landmarks: ``(68, 2)`` (smoothed) landmarks for this frame.
+        stable_reference: The mean face's ``STABLE_POINTS``, ``(8, 2)``.
+
+    Returns:
+        A ``(96, 96, 3)`` uint8 crop.
+
+    Raises:
+        OverflowError: If the aligned mouth centre is too far from the
+            aligned frame's centre (same check as auto-AVSR's ``cut_patch``).
+    """
+    transform = cv2.estimateAffinePartial2D(
+        landmarks[list(STABLE_POINTS)], stable_reference, method=cv2.LMEDS,
+    )[0]
+    aligned = cv2.warpAffine(
+        frame, transform, dsize=(ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE),
+        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+    )
+    aligned_landmarks = landmarks @ transform[:, :2].T + transform[:, 2]
+
+    half = MOUTH_CROP_SIZE // 2
+    center_x, center_y = aligned_landmarks[MOUTH_SLICE].mean(axis=0)
+    if abs(center_y - aligned.shape[0] / 2) > half + CENTER_BIAS_THRESHOLD:
+        raise OverflowError("too much bias in height")
+    if abs(center_x - aligned.shape[1] / 2) > half + CENTER_BIAS_THRESHOLD:
+        raise OverflowError("too much bias in width")
+    y_min = int(round(np.clip(center_y - half, 0, aligned.shape[0])))
+    y_max = int(round(np.clip(center_y + half, 0, aligned.shape[0])))
+    x_min = int(round(np.clip(center_x - half, 0, aligned.shape[1])))
+    x_max = int(round(np.clip(center_x + half, 0, aligned.shape[1])))
+    return np.copy(aligned[y_min:y_max, x_min:x_max])
 
 
 _EVAL_TRANSFORM = nn.Sequential(
@@ -80,8 +144,8 @@ def crop_mouth(video_path: PathLike, landmark_path: PathLike) -> torch.Tensor:
         counts differ, both are cut to the shorter one.
 
     Raises:
-        ValueError: If auto-AVSR's ``VideoProcess`` rejects the clip (no
-            landmark in any frame, or fewer than 12 frames).
+        ValueError: If no frame has landmarks, or the clip has fewer
+            than 12 frames (auto-AVSR rejects those too).
     """
     from torchcodec.decoders import VideoDecoder
 
@@ -96,13 +160,20 @@ def crop_mouth(video_path: PathLike, landmark_path: PathLike) -> torch.Tensor:
             video_path, len(frames), len(landmarks), num_frames,
         )
 
-    video_process = _load_video_process()(convert_gray=False)
-    crops = video_process(frames[:num_frames], list(landmarks[:num_frames]))
-    if crops is None:
-        message = f"{video_path}: auto-AVSR VideoProcess rejected the clip (no landmarks or < 12 frames)"
+    filled = _interpolate_landmarks(landmarks[:num_frames])
+    if filled is None or len(filled) < MIN_FRAMES:
+        message = f"{video_path}: cannot crop (no landmarks, or fewer than {MIN_FRAMES} frames)"
         logger.error(message)
         raise ValueError(message)
-    return torch.from_numpy(crops)
+
+    stable_reference = np.load(MEAN_FACE_PATH)[list(STABLE_POINTS)]
+    crops = []
+    for t in range(num_frames):
+        half_window = min(SMOOTHING_HALF_WINDOW, t, num_frames - 1 - t)
+        smoothed = np.mean(filled[t - half_window:t + half_window + 1], axis=0)
+        smoothed += filled[t].mean(axis=0) - smoothed.mean(axis=0)
+        crops.append(_crop_frame(frames[t], smoothed, stable_reference))
+    return torch.from_numpy(np.stack(crops))
 
 
 def prepare_appearance_inputs(video_path: PathLike, landmark_path: PathLike) -> torch.Tensor:
