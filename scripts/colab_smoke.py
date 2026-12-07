@@ -27,7 +27,11 @@ from pathlib import Path
 from typing import List, Tuple
 
 import hydra
-import torch
+
+# Clip lengths vary from batch to batch, which fragments GPU memory; must be set before CUDA starts.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+import torch  # noqa: E402
 from omegaconf import DictConfig
 from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
