@@ -42,14 +42,15 @@ class BaseEncoder(nn.Module, ABC):
         """Number of output frames per second of input."""
 
     @abstractmethod
-    def forward(self, x: torch.Tensor, lengths: torch.Tensor) -> EncoderOutput:
+    def forward(self, *inputs: torch.Tensor) -> EncoderOutput:
         """Encode a padded batch.
 
         Args:
-            x: Padded input batch (shape depends on the encoder).
-            lengths: ``(B,)`` long tensor, each sample's real (unpadded)
-                input length, in the input's own units (samples for audio,
-                frames for video).
+            *inputs: The encoder's padded input tensor(s) (one for audio,
+                patches + coordinates for landmarks), followed by a
+                ``(B,)`` long ``lengths`` tensor as the LAST argument: each
+                sample's real (unpadded) input length, in the input's own
+                units (samples for audio, frames for video).
 
         Returns:
             An ``EncoderOutput`` at this encoder's native frame rate.
