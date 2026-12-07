@@ -1,9 +1,9 @@
 # Hydra config for scripts/colab_smoke.py (data-wait measurement on the Colab GPU).
 
+# Hydra's default logging is kept on purpose: with it disabled, the INFO results
+# were silent on Kaggle.
 defaults:
   - _self_
-  - override hydra/hydra_logging: disabled
-  - override hydra/job_logging: disabled
 
 hydra:
   output_subdir: null
@@ -15,7 +15,7 @@ split: train
 shards: [0]                # shard indices pulled to Colab
 landmark_checkpoint: null  # GRID warm start; null = random weights (speed is the same)
 
-batch_size: 8
+batch_size: 4              # LMFE needs ~10-15 MB per frame in training; 8 x ~150 frames OOMs a 16 GB T4
 num_workers: null          # null = number of CPU cores
 steps: 100
 warmup_steps: 10           # excluded from the timing

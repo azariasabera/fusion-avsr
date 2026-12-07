@@ -74,7 +74,8 @@ def main(cfg: DictConfig) -> None:
 
     cpu_count = len(os.sched_getaffinity(0))
     num_workers = cfg.num_workers if cfg.num_workers is not None else cpu_count
-    use_bf16 = torch.cuda.is_bf16_supported()
+    # Native bf16 needs compute capability >= 8 (A100, L4); a T4 only emulates it, which is slow -> fp16 there.
+    use_bf16 = torch.cuda.get_device_capability()[0] >= 8
     logger.info("GPU %s | CPU cores (nproc) %d | DataLoader workers %d | %s autocast",
                 torch.cuda.get_device_name(0), cpu_count, num_workers, "bf16" if use_bf16 else "fp16")
 
