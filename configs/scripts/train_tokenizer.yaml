@@ -10,4 +10,3 @@ hydra:
 
 cache_dir: null  # e.g. /scratch/your_project_name/cache/v1 (must be set); output goes to <cache_dir>/tokenizer/
 vocab_size: 500
-seed: 42

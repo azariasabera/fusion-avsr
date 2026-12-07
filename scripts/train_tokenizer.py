@@ -54,11 +54,12 @@ def main(cfg: DictConfig) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = out_dir / f"lrs3_unigram{cfg.vocab_size}"
     # Only <unk> is reserved; the CTC blank and the decoder's sos/eos are added by the model.
+    # Deterministic: every sentence is used (no sampling), so no seed is needed.
     spm.SentencePieceTrainer.train(
         sentence_iterator=iter(clip["transcript"] for clip in clips),
         model_prefix=str(prefix), vocab_size=cfg.vocab_size, model_type="unigram",
         character_coverage=1.0, unk_id=0, bos_id=-1, eos_id=-1, pad_id=-1,
-        random_seed=cfg.seed, minloglevel=2,
+        minloglevel=2,
     )
     tokenizer = spm.SentencePieceProcessor(model_file=f"{prefix}.model")
 
