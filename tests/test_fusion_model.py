@@ -30,13 +30,14 @@ def make_batch(streams, lengths=(8, 6), num_tokens=(3, 2)) -> dict:
 
 def test_gated_fusion_trains_a_step_and_gate_ignores_dropped_streams():
     streams = ["audio", "appearance", "landmark"]
-    model = FusionModel(streams, "gated", VOCAB, d_model=32, num_heads=2, post_layers=1, decoder_layers=1, ffn_dim=64)
+    model = FusionModel(streams, "gated", VOCAB, d_model=32, num_heads=2, post_layers=1, decoder_layers=1, ffn_dim=64,
+                        aux_landmark_ctc=0.3)
     out = model(make_batch(streams))
-    assert torch.isfinite(out["loss"])
+    assert torch.isfinite(out["loss"]) and torch.isfinite(out["aux_ctc_loss"]) and out["aux_ctc_loss"] > 0
     out["loss"].backward()
 
     # Dropout 1.0 drops all but one random stream per clip: that stream must get all the weight.
-    model.modality_dropout = 1.0
+    model.drop_probs = [1.0, 1.0, 1.0]
     gate = model.encode(make_batch(streams))["gate"]
     assert torch.allclose(gate.sum(-1), torch.ones(gate.shape[:2]))
     assert ((gate == 0) | (gate == 1)).all()

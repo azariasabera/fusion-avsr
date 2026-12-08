@@ -19,7 +19,7 @@ remote_dir: null                      # e.g. allas:fusion-avsr-runs (rclone remo
 resume: true                          # continue from <output_dir>/<run_id>/last.pt if it exists
 
 epochs: 15
-freeze_landmark_epochs: 2             # landmark encoder runs without gradients in the first epochs
+freeze_landmark_epochs: 0             # epochs with the landmark encoder frozen; 0 = the aux CTC trains it from the start
 num_workers: null                     # null = number of CPU cores
 log_every: 50                         # batches
 save_every_minutes: 20
@@ -31,7 +31,10 @@ model:
   decoder_layers: 4
   ffn_dim: 1024
   dropout: 0.1
-  modality_dropout: 0.1
+  # Per-stream drop probability in training (streams a system lacks are ignored).
+  # Appearance is dropped more often so the gate meets clips where audio is
+  # noisy and only the landmark stream is left to rely on.
+  modality_dropout: {audio: 0.15, appearance: 0.3, landmark: 0.1}
   landmark_checkpoint: null           # GRID warm start (.pth); null = random init
 
 optim:
@@ -46,5 +49,8 @@ loss:
   ctc: 0.3
   snr: 0.1
   label_smoothing: 0.1
+  # Extra CTC loss on the landmark stream alone, so its encoder learns even
+  # when the gate gives it ~0 weight. Used only by systems with landmarks.
+  aux_landmark_ctc: 0.3
 
 seed: 42

@@ -22,7 +22,8 @@ Module graph (d = ``d_model``):
     Transformer decoder over the post-fusion output -> next-token logits
 
 Modality dropout (training only): each stream of each clip is dropped with
-probability ``modality_dropout`` (at least one stream is always kept). A
+its own probability (at least one stream is always kept). In evaluation,
+streams listed in ``eval_drop`` are dropped for every clip. A
 dropped stream is zeroed and, in the gated model, its gate logit is set to
 -inf, so its weight is exactly 0.
 
@@ -34,7 +35,7 @@ from __future__ import annotations
 
 import math
 from contextlib import nullcontext
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -76,10 +77,11 @@ class FusionModel(nn.Module):
         decoder_layers: int = 4,
         ffn_dim: int = 1024,
         dropout: float = 0.1,
-        modality_dropout: float = 0.1,
+        modality_dropout: Union[float, Mapping[str, float]] = 0.1,
         landmark_checkpoint: Optional[str] = None,
         loss_weights: Sequence[float] = (0.7, 0.3, 0.1),
         label_smoothing: float = 0.1,
+        aux_landmark_ctc: float = 0.0,
     ) -> None:
         """Args:
             streams: Subset of ``("audio", "appearance", "landmark")``.
@@ -88,11 +90,15 @@ class FusionModel(nn.Module):
             d_model: Shared feature size after projection.
             num_heads, post_layers, decoder_layers, ffn_dim, dropout:
                 Transformer sizes.
-            modality_dropout: Per-stream drop probability in training.
+            modality_dropout: Drop probability in training, one value for
+                all streams or a ``{stream: probability}`` mapping.
             landmark_checkpoint: GRID-pretrained landmark weights (if the
                 landmark stream is used); ``None`` = random init.
             loss_weights: ``(ce, ctc, snr)`` weights of the total loss.
             label_smoothing: For the decoder's cross-entropy.
+            aux_landmark_ctc: Weight of an extra CTC loss on the landmark
+                stream alone (0 = off). It gives the landmark encoder a
+                gradient even when the gate assigns it almost no weight.
         """
         super().__init__()
         if fusion not in ("concat", "gated"):
@@ -101,9 +107,15 @@ class FusionModel(nn.Module):
         self.fusion = fusion
         self.vocab_size = vocab_size
         self.blank = self.sos_eos = vocab_size
-        self.modality_dropout = modality_dropout
+        if isinstance(modality_dropout, (int, float)):
+            modality_dropout = {s: float(modality_dropout) for s in self.streams}
+        modality_dropout = dict(modality_dropout)
+        self.drop_probs = [float(modality_dropout.get(s, 0.0)) for s in self.streams]
+        # Set by the evaluation code: streams dropped for every clip (e.g. ("appearance",)).
+        self.eval_drop: Tuple[str, ...] = ()
         self.loss_weights = tuple(loss_weights)
         self.label_smoothing = label_smoothing
+        self.aux_landmark_ctc = aux_landmark_ctc if "landmark" in streams else 0.0
         # Set by the training loop: run the landmark encoder without gradients (early epochs).
         self.freeze_landmark = False
 
@@ -128,6 +140,7 @@ class FusionModel(nn.Module):
             post_layers, enable_nested_tensor=False,
         )
         self.ctc_head = nn.Linear(d_model, vocab_size + 1)
+        self.landmark_ctc_head = nn.Linear(d_model, vocab_size + 1) if self.aux_landmark_ctc > 0 else None
         self.token_embedding = nn.Embedding(vocab_size + 1, d_model)
         self.decoder = nn.TransformerDecoder(
             nn.TransformerDecoderLayer(d_model, num_heads, ffn_dim, dropout, batch_first=True), decoder_layers,
@@ -135,11 +148,16 @@ class FusionModel(nn.Module):
         self.decoder_head = nn.Linear(d_model, vocab_size + 1)
 
     def _drop_streams(self, batch_size: int, device: torch.device) -> torch.Tensor:
-        """``(B, S)`` bool, True = stream kept. All True outside training."""
+        """``(B, S)`` bool, True = stream kept. In evaluation only ``eval_drop`` streams are dropped."""
         present = torch.ones(batch_size, len(self.streams), dtype=torch.bool, device=device)
-        if not self.training or self.modality_dropout <= 0 or len(self.streams) == 1:
+        if not self.training:
+            for s in self.eval_drop:
+                present[:, self.streams.index(s)] = False
             return present
-        present = torch.rand(batch_size, len(self.streams), device=device) >= self.modality_dropout
+        if len(self.streams) == 1 or max(self.drop_probs) <= 0:
+            return present
+        probs = torch.tensor(self.drop_probs, device=device)
+        present = torch.rand(batch_size, len(self.streams), device=device) >= probs
         none_left = ~present.any(dim=1)
         keep = torch.randint(len(self.streams), (batch_size,), device=device)
         present[none_left, keep[none_left]] = True
@@ -151,7 +169,8 @@ class FusionModel(nn.Module):
         Returns:
             ``memory`` (B, T, d), ``mask`` (B, T) True for real frames,
             ``ctc_logits`` (B, T, V+1), ``snr_logits`` (B, 7) or None, and
-            ``gate`` (B, T, S) or None.
+            ``gate`` (B, T, S) or None, ``aux_ctc_logits`` (B, T, V+1) from
+            the landmark stream alone or None.
         """
         lengths = batch["lengths"]
         device = self.ctc_head.weight.device
@@ -166,6 +185,9 @@ class FusionModel(nn.Module):
             with torch.no_grad() if self.freeze_landmark else nullcontext():
                 features["landmark"] = self.landmark_encoder(batch["patches"], batch["coords"], lengths).features
         projected = [self.projections[s](features[s]) for s in self.streams]
+        aux_ctc_logits = None
+        if self.landmark_ctc_head is not None:
+            aux_ctc_logits = self.landmark_ctc_head(projected[self.streams.index("landmark")])
 
         snr_logits, frame_snr = None, None
         if self.snr_head is not None:
@@ -191,23 +213,30 @@ class FusionModel(nn.Module):
 
         memory = self.post_fusion(self.positions(fused), src_key_padding_mask=~mask)
         return {"memory": memory, "mask": mask, "ctc_logits": self.ctc_head(memory),
-                "snr_logits": snr_logits, "gate": gate}
+                "snr_logits": snr_logits, "gate": gate, "aux_ctc_logits": aux_ctc_logits}
 
     def forward(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         """Encode, decode with teacher forcing, and compute the losses.
 
         Returns:
-            ``encode``'s outputs plus ``loss``, ``ce_loss``, ``ctc_loss`` and
-            ``snr_loss`` (0 when there is no SNR head).
+            ``encode``'s outputs plus ``loss``, ``ce_loss``, ``ctc_loss``,
+            ``snr_loss`` (0 without an SNR head) and ``aux_ctc_loss`` (0 when
+            the auxiliary landmark CTC is off).
         """
         out = self.encode(batch)
         tokens, token_lengths = batch["tokens"], batch["token_lengths"]
         device = out["memory"].device
         tokens, token_lengths = tokens.to(device), token_lengths.to(device)
 
-        log_probs = out["ctc_logits"].float().log_softmax(-1).transpose(0, 1)  # (T, B, V+1)
-        ctc_loss = F.ctc_loss(log_probs, tokens[tokens >= 0], batch["lengths"].to(device), token_lengths,
+        def ctc(logits: torch.Tensor) -> torch.Tensor:
+            log_probs = logits.float().log_softmax(-1).transpose(0, 1)  # (T, B, V+1)
+            return F.ctc_loss(log_probs, tokens[tokens >= 0], batch["lengths"].to(device), token_lengths,
                               blank=self.blank, zero_infinity=True)
+
+        ctc_loss = ctc(out["ctc_logits"])
+        aux_ctc_loss = torch.zeros((), device=device)
+        if out["aux_ctc_logits"] is not None:
+            aux_ctc_loss = ctc(out["aux_ctc_logits"])
 
         # Decoder: input <sos> y_1..y_L, target y_1..y_L <eos>.
         is_pad = tokens < 0
@@ -223,8 +252,8 @@ class FusionModel(nn.Module):
         if out["snr_logits"] is not None:
             snr_loss = F.cross_entropy(out["snr_logits"].float(), batch["snr_class"].to(device))
         w_ce, w_ctc, w_snr = self.loss_weights
-        out.update(loss=w_ce * ce_loss + w_ctc * ctc_loss + w_snr * snr_loss,
-                   ce_loss=ce_loss, ctc_loss=ctc_loss, snr_loss=snr_loss)
+        loss = w_ce * ce_loss + w_ctc * ctc_loss + w_snr * snr_loss + self.aux_landmark_ctc * aux_ctc_loss
+        out.update(loss=loss, ce_loss=ce_loss, ctc_loss=ctc_loss, snr_loss=snr_loss, aux_ctc_loss=aux_ctc_loss)
         return out
 
     def decode(self, decoder_in: torch.Tensor, memory: torch.Tensor, memory_mask: torch.Tensor) -> torch.Tensor:

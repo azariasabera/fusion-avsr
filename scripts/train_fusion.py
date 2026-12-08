@@ -74,9 +74,10 @@ def lr_factor(step: int, total_steps: int, warmup_fraction: float) -> float:
 
 @torch.no_grad()
 def validate(model: FusionModel, loader: DataLoader, tokenizer, device: torch.device, autocast: dict) -> dict:
-    """Greedy-CTC WER overall and per SNR class, and the mean gate weights per SNR class."""
+    """Greedy-CTC WER overall and per SNR class, the mean gate weights per SNR class,
+    and the landmark-only WER of the auxiliary CTC head (if it is on)."""
     model.eval()
-    refs, hyps, classes = [], [], []
+    refs, hyps, classes, aux_hyps = [], [], [], []
     gate_sum = torch.zeros(NUM_SNR_CLASSES, len(model.streams))
     gate_frames = torch.zeros(NUM_SNR_CLASSES)
     for batch in loader:
@@ -85,6 +86,9 @@ def validate(model: FusionModel, loader: DataLoader, tokenizer, device: torch.de
             out = model.encode(batch)
         for ids in greedy_ctc_decode(out["ctc_logits"], batch["lengths"], model.blank):
             hyps.append(tokenizer.decode(ids))
+        if out["aux_ctc_logits"] is not None:
+            for ids in greedy_ctc_decode(out["aux_ctc_logits"], batch["lengths"], model.blank):
+                aux_hyps.append(tokenizer.decode(ids))
         refs.extend(batch["transcript"])
         classes.extend(batch["snr_class"].tolist())
         if out["gate"] is not None:
@@ -93,6 +97,8 @@ def validate(model: FusionModel, loader: DataLoader, tokenizer, device: torch.de
             gate_frames.index_add_(0, batch["snr_class"].cpu(), batch["lengths"].float().cpu())
 
     metrics = {"val_wer": jiwer.wer(refs, hyps)}
+    if aux_hyps:
+        metrics["val_wer_landmark_aux"] = jiwer.wer(refs, aux_hyps)
     for c, name in enumerate(SNR_NAMES):
         pairs = [(r, h) for r, h, k in zip(refs, hyps, classes) if k == c]
         if pairs:
@@ -145,6 +151,7 @@ def main(cfg: DictConfig) -> None:
         decoder_layers=cfg.model.decoder_layers, ffn_dim=cfg.model.ffn_dim, dropout=cfg.model.dropout,
         modality_dropout=cfg.model.modality_dropout, landmark_checkpoint=cfg.model.landmark_checkpoint,
         loss_weights=(cfg.loss.ce, cfg.loss.ctc, cfg.loss.snr), label_smoothing=cfg.loss.label_smoothing,
+        aux_landmark_ctc=cfg.loss.aux_landmark_ctc,
     ).to(device)
     landmark_params = list(model.landmark_encoder.parameters()) if model.landmark_encoder is not None else []
     landmark_ids = {id(p) for p in landmark_params}
@@ -206,15 +213,22 @@ def main(cfg: DictConfig) -> None:
             clips += len(batch["lengths"])
 
             if (batch_index + 1) % cfg.log_every == 0:
-                logger.info("epoch %d batch %d/%d loss %.3f (ce %.3f ctc %.3f snr %.3f) lr %.2e %.1f clips/s",
+                logger.info("epoch %d batch %d/%d loss %.3f (ce %.3f ctc %.3f snr %.3f aux %.3f) lr %.2e %.1f clips/s",
                             epoch + 1, batch_index + 1, num_batches, out["loss"].item(),
                             out["ce_loss"].item(), out["ctc_loss"].item(), out["snr_loss"].item(),
+                            out["aux_ctc_loss"].item(),
                             scheduler.get_last_lr()[0], clips / (time.time() - started))
             if time.time() - last_save > 60 * cfg.save_every_minutes:
                 save(epoch, batch_index + 1)
                 last_save = time.time()
 
         metrics = validate(model, val_loader, tokenizer, device, autocast)
+        if "appearance" in model.streams and len(model.streams) > 1:
+            # Same val set with appearance removed: how well the rest (incl. landmark) copes.
+            model.eval_drop = ("appearance",)
+            no_app = validate(model, val_loader, tokenizer, device, autocast)
+            model.eval_drop = ()
+            metrics.update({f"noapp_{k}": v for k, v in no_app.items() if not k.startswith("val_wer_landmark_aux")})
         metrics.update(epoch=epoch + 1, train_minutes=(time.time() - started) / 60)
         logger.info("Epoch %d: %s", epoch + 1, ", ".join(f"{k} {v:.3f}" for k, v in metrics.items()))
         log_path = run_dir / "metrics.csv"
